@@ -12,7 +12,7 @@ import { PresetManager } from "pages/preset_manager.slint";
 import { Rigs, RigFileInfo, RigItem, RigsOnline } from "pages/rigs_view.slint";
 import { OnlineRig, OnlineDep } from "pages/rigs_online.slint";
 import { SceneManager } from "pages/scene_manager.slint";
-import { LooperView } from "pages/looper_view.slint";
+import { LooperView, LoopLength } from "pages/looper_view.slint";
 import { LiveView } from "pages/live_view.slint";
 import { CatalogView } from "pages/catalog_view.slint";
 import { SettingsView } from "pages/settings_view.slint";
@@ -105,10 +105,10 @@ export component App inherits Window {
     private property <int> page-focus: 0;
     private property <int> page-slots: root.current-view == View.presets ? root.presets.length
         : root.current-view == View.live ? root.live-tiles.length + 3
-        : root.current-view == View.looper ? 17
+        : root.current-view == View.looper ? 18
         : root.current-view == View.tuner ? 2
         : root.current-view == View.settings ? root.hardware-start + 1
-        : root.current-view == View.hardware ? root.hw-i2c-start + (Features.gpio ? 1 : 0) + (Features.gpio && root.hardware-i2c ? 3 : 0) : 0;
+        : root.current-view == View.hardware ? root.hw-i2c-start + (Features.gpio ? 1 : 0) + (Features.gpio && root.hardware-i2c ? (root.hardware-i2c-pots ? 2 : 3) : 0) : 0;
     // Settings → Audio & system: the list open (row, -1 none) and the
     // choice the encoder is on
     private property <int> system-picker: -1;
@@ -161,6 +161,10 @@ export component App inherits Window {
     private property <int> hw-i2c-start: root.hw-tap-start + (root.footswitch-count >= 2 ? 1 : 0);
     private property <EncoderStop> hardware-stop: root.hardware-stop-at(root.page-focus);
     private property <int> browser-selected-index: 0;
+    // Add effect page: its search and family, the on-screen keyboard open
+    in-out property <string> browser-query: "";
+    in-out property <string> browser-category: "All";
+    private property <bool> browser-typing: false;
 
     // Split chain insertion mode: 0 = main, 1 = top branch, 2 = bottom branch
     private property <int> split-insertion-mode: 0;
@@ -204,9 +208,17 @@ export component App inherits Window {
     in-out property <bool> looper-quantize: false;
     in-out property <bool> looper-click: false;
     in-out property <float> looper-click-level: 0.5;
+    // Fixed loop length in bars (0: free), as set; the longest that fits
+    // the looper at the tempo (0: none), and the bars the recording ends at
+    in-out property <int> looper-length-bars: 0;
+    in-out property <int> looper-longest-length: 8;
+    in-out property <int> looper-ending-bars: 0;
 
     // Plugins / chain
-    in-out property <[PluginItem]> available-plugins: [];
+    // Add effect page: the plugins that match its family and search, out
+    // of browser-total
+    in property <[PluginItem]> browser-plugins: [];
+    in property <int> browser-total: 0;
     in-out property <[PositionedNode]> positioned-nodes: [];
     in-out property <[Connector]> connectors: [];
     in-out property <[DropSlotView]> drop-slots: [];
@@ -296,6 +308,8 @@ export component App inherits Window {
     in-out property <string> hardware-i2c-module: "";
     in-out property <int> hardware-i2c-steps: 1;
     in-out property <bool> hardware-i2c-reverse: false;
+    // The board has pots (no counts per detent)
+    in-out property <bool> hardware-i2c-pots: false;
     in-out property <string> hardware-i2c-found: "";
     in-out property <string> hardware-message: "";  // error
     // MIDI
@@ -428,6 +442,7 @@ export component App inherits Window {
 
     // ------------------------------------------------------------ callbacks
     callback add-plugin-to-chain(string);
+    callback browser-filter();                        // browser-query or browser-category changed
     callback catalog-search(string);
     callback catalog-pick-family(string);
     callback catalog-install(string);
@@ -546,7 +561,7 @@ export component App inherits Window {
     callback looper-undo();
     callback looper-clear();
     callback looper-level-changed(float);
-    callback looper-settings-changed(int, bool, bool, bool, float);
+    callback looper-settings-changed(int, bool, bool, bool, float, int);
     callback looper-multiply();
     callback looper-half-speed-changed(bool);
     callback looper-loops-opened();
@@ -660,7 +675,30 @@ export component App inherits Window {
         root.split-insertion-mode = mode;
         root.target-split-index = split-id;
         root.browser-selected-index = 0;
+        root.browser-query = "";
+        root.browser-category = "All";
+        root.browser-typing = false;
         root.current-view = View.browser;
+    }
+
+    // A key typed on the Add effect page edits its search: printable text
+    // is added, Backspace erases the last character. False for other keys.
+    function browser-type(event: KeyEvent) -> bool {
+        if (event.modifiers.control || event.modifiers.alt || event.modifiers.meta) {
+            return false;
+        }
+        if (event.text == Key.Backspace) {
+            root.browser-query = TextEditing.erase(root.browser-query, 2147483647, 2147483647).text;
+            return true;
+        }
+        // One character, not a control one nor a special key (Slint gives
+        // those private-use characters from U+F700)
+        if (event.text.character-count == 1 && event.text >= " " && event.text != Key.Delete
+                && (event.text < "\u{F700}" || event.text > "\u{F8FF}")) {
+            root.browser-query += event.text;
+            return true;
+        }
+        return false;
     }
 
     function add-plugin(uri: string) {
@@ -698,36 +736,42 @@ export component App inherits Window {
         }
     }
 
-    // The value a page's encoder adjusts: tempo, looper tempo / bar / click
-    // level / level, reference pitch
+    // The value a page's encoder adjusts: tempo, looper tempo / bar / length
+    // (its place in the list) / click level / level, reference pitch
     function page-value() -> float {
         root.current-view == View.live ? root.tempo
             : root.current-view == View.looper ? (root.page-focus == 9 ? root.tempo : root.page-focus == 11 ? root.looper-beats-per-bar
-                : root.page-focus == 15 ? root.looper-click-level : root.looper-level)
+                : root.page-focus == 12 ? LoopLength.index(LoopLength.shown(root.looper-length-bars, root.looper-longest-length))
+                : root.page-focus == 16 ? root.looper-click-level : root.looper-level)
             : root.tuner-reference-pitch
     }
 
     // Encoder steps per unit of the page value (levels move by 5 %)
     function page-scale() -> float {
-        root.current-view == View.looper && (root.page-focus == 15 || root.page-focus == 16) ? 20 : 1
+        root.current-view == View.looper && (root.page-focus == 16 || root.page-focus == 17) ? 20 : 1
     }
 
-    function set-looper-settings(beats: int, count-in: bool, quantize: bool, click: bool, click-level: float) {
+    function set-looper-settings(beats: int, count-in: bool, quantize: bool, click: bool, click-level: float, length: int) {
         root.looper-beats-per-bar = max(2, min(12, beats));
         root.looper-count-in = count-in;
         root.looper-quantize = quantize;
         root.looper-click = click;
         root.looper-click-level = max(0, min(1, click-level));
-        root.looper-settings-changed(root.looper-beats-per-bar, count-in, quantize, click, root.looper-click-level);
+        root.looper-length-bars = max(0, min(8, length));
+        root.looper-settings-changed(root.looper-beats-per-bar, count-in, quantize, click, root.looper-click-level, root.looper-length-bars);
     }
 
     function set-page-value(v: float) {
         if (root.current-view == View.live || (root.current-view == View.looper && root.page-focus == 9)) {
             root.set-tempo(max(40, min(240, v)));
         } else if (root.current-view == View.looper && root.page-focus == 11) {
-            root.set-looper-settings(v, root.looper-count-in, root.looper-quantize, root.looper-click, root.looper-click-level);
-        } else if (root.current-view == View.looper && root.page-focus == 15) {
-            root.set-looper-settings(root.looper-beats-per-bar, root.looper-count-in, root.looper-quantize, root.looper-click, v);
+            root.set-looper-settings(v, root.looper-count-in, root.looper-quantize, root.looper-click, root.looper-click-level, root.looper-length-bars);
+        } else if (root.current-view == View.looper && root.page-focus == 12) {
+            // Up to the longest length that fits
+            root.set-looper-settings(root.looper-beats-per-bar, root.looper-count-in, root.looper-quantize, root.looper-click, root.looper-click-level,
+                LoopLength.at(max(0, min(LoopLength.index(root.looper-longest-length), round(v)))));
+        } else if (root.current-view == View.looper && root.page-focus == 16) {
+            root.set-looper-settings(root.looper-beats-per-bar, root.looper-count-in, root.looper-quantize, root.looper-click, v, root.looper-length-bars);
         } else if (root.current-view == View.looper) {
             root.looper-level = max(0, min(1, v));
             root.looper-level-changed(root.looper-level);
@@ -777,17 +821,18 @@ export component App inherits Window {
             }
         } else if (root.current-view == View.looper && i == 10) {
             root.tap-tempo();
-        } else if (root.current-view == View.looper && i == 12) {
-            root.set-looper-settings(root.looper-beats-per-bar, !root.looper-count-in, root.looper-quantize, root.looper-click, root.looper-click-level);
         } else if (root.current-view == View.looper && i == 13) {
-            root.set-looper-settings(root.looper-beats-per-bar, root.looper-count-in, !root.looper-quantize, root.looper-click, root.looper-click-level);
+            root.set-looper-settings(root.looper-beats-per-bar, !root.looper-count-in, root.looper-quantize, root.looper-click, root.looper-click-level, root.looper-length-bars);
         } else if (root.current-view == View.looper && i == 14) {
-            root.set-looper-settings(root.looper-beats-per-bar, root.looper-count-in, root.looper-quantize, !root.looper-click, root.looper-click-level);
+            root.set-looper-settings(root.looper-beats-per-bar, root.looper-count-in, !root.looper-quantize, root.looper-click, root.looper-click-level, root.looper-length-bars);
+        } else if (root.current-view == View.looper && i == 15) {
+            root.set-looper-settings(root.looper-beats-per-bar, root.looper-count-in, root.looper-quantize, !root.looper-click, root.looper-click-level, root.looper-length-bars);
         } else if (root.current-view == View.tuner && i == 0) {
             root.tuner-mute-enabled = !root.tuner-mute-enabled;
             root.tuner-mute-toggled(root.tuner-mute-enabled);
         } else {
-            // Tempo, looper tempo / bar / click level / level, reference pitch
+            // Tempo, looper tempo / bar / length / click level / level,
+            // reference pitch
             root.adjust-from = root.page-value();
             root.adjusting = true;
         }
@@ -1039,7 +1084,8 @@ export component App inherits Window {
             return { what: "tap", index: 0 };
         }
         let r = i - root.hw-i2c-start;
-        return { what: r == 0 ? "i2c" : r == 1 ? "i2c-module" : r == 2 ? "i2c-steps" : "i2c-reverse", index: 0 };
+        // A board of pots has no steps per detent
+        return { what: r == 0 ? "i2c" : r == 1 ? "i2c-module" : r == 2 && !root.hardware-i2c-pots ? "i2c-steps" : "i2c-reverse", index: 0 };
     }
 
     // Encoder press on Settings → Hardware: a toggle switches, a stepper is
@@ -1108,6 +1154,22 @@ export component App inherits Window {
         // Learning only makes sense in the block editor
         if (root.current-view != View.editor && root.midi-learning) {
             root.midi-learn-toggled(false);
+        }
+    }
+
+    // The search of the Add effect page shows another list
+    changed browser-query => {
+        root.browser-selected-index = 0;
+        root.browser-filter();
+    }
+    changed browser-category => {
+        root.browser-selected-index = 0;
+        root.browser-filter();
+    }
+    // Its on-screen keyboard closed and took the focus with it
+    changed browser-typing => {
+        if (!root.browser-typing) {
+            keys.focus();
         }
     }
 
@@ -1410,7 +1472,11 @@ export component App inherits Window {
             }
 
             if root.current-view == View.browser: PluginBrowser {
-                plugins: root.available-plugins;
+                plugins: root.browser-plugins;
+                total: root.browser-total;
+                query <=> root.browser-query;
+                category-filter <=> root.browser-category;
+                typing <=> root.browser-typing;
                 selected-index: root.browser-selected-index;
                 demo-plugins: root.demo-plugins;
                 target-label: root.split-insertion-mode == 1 ? "Top branch of the split" :
@@ -1420,6 +1486,13 @@ export component App inherits Window {
                     root.add-plugin(uri);
                 }
                 open-store => {
+                    root.catalog-open = -1;
+                    root.current-view = View.store;
+                    root.catalog-opened();
+                }
+                search-store(q) => {
+                    root.catalog-pick-family("All");
+                    root.catalog-search(q);
                     root.catalog-open = -1;
                     root.current-view = View.store;
                     root.catalog-opened();
@@ -1523,6 +1596,9 @@ export component App inherits Window {
                 quantize: root.looper-quantize;
                 click: root.looper-click;
                 click-level: root.looper-click-level;
+                length-bars: root.looper-length-bars;
+                longest-length: root.looper-longest-length;
+                ending-bars: root.looper-ending-bars;
                 half-speed: root.looper-half-speed;
                 can-double: root.looper-can-double;
                 wave: root.looper-wave;
@@ -1536,8 +1612,8 @@ export component App inherits Window {
                 tap => {
                     root.tap-tempo();
                 }
-                settings-changed(beats, count-in, quantize, click, click-level) => {
-                    root.set-looper-settings(beats, count-in, quantize, click, click-level);
+                settings-changed(beats, count-in, quantize, click, click-level, length) => {
+                    root.set-looper-settings(beats, count-in, quantize, click, click-level, length);
                 }
                 multiply-clicked => {
                     root.looper-multiply();
@@ -1775,6 +1851,7 @@ export component App inherits Window {
                 hardware-i2c-module: root.hardware-i2c-module;
                 hardware-i2c-steps: root.hardware-i2c-steps;
                 hardware-i2c-reverse: root.hardware-i2c-reverse;
+                hardware-i2c-pots: root.hardware-i2c-pots;
                 hardware-i2c-found: root.hardware-i2c-found;
                 hardware-set-i2c(on) => {
                     root.hardware-set-i2c(on);
@@ -2188,7 +2265,7 @@ export component App inherits Window {
                     }
                     root.add-focused = next == n;
                 } else if (root.current-view == View.browser) {
-                    root.browser-selected-index = max(0, min(root.available-plugins.length - 1, root.browser-selected-index + d));
+                    root.browser-selected-index = max(0, min(root.browser-plugins.length - 1, root.browser-selected-index + d));
                 }
                 root.encoder-used();
                 return accept;
@@ -2247,11 +2324,17 @@ export component App inherits Window {
                 } else if (root.page-slots > 0) {
                     root.page-press();
                 } else if (root.current-view == View.browser) {
-                    if (root.browser-selected-index >= 0 && root.browser-selected-index < root.available-plugins.length) {
-                        root.add-plugin(root.available-plugins[root.browser-selected-index].uri);
+                    if (root.browser-selected-index >= 0 && root.browser-selected-index < root.browser-plugins.length) {
+                        root.add-plugin(root.browser-plugins[root.browser-selected-index].uri);
                     }
                 }
                 root.encoder-used();
+                return accept;
+            }
+            // Add effect page: typing searches (digits and "t" included:
+            // plugin names have them)
+            if (root.current-view == View.browser && !root.pages-open && !root.dialog-open
+                    && root.browser-type(event)) {
                 return accept;
             }
             // Footswitches 1-8 and tap tempo, from a computer keyboard
@@ -2338,6 +2421,9 @@ export component App inherits Window {
                     }
                 } else if (root.current-view == View.setlists) {
                     root.current-view = View.presets;
+                } else if (root.current-view == View.browser && root.browser-query != "") {
+                    // Clears the search first
+                    root.browser-query = "";
                 } else if (root.current-view == View.editor || root.current-view == View.browser) {
                     root.current-view = View.rack;
                 } else {

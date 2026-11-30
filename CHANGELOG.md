@@ -7,6 +7,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.20.0](https://github.com/Siryu6/OpenRig/compare/v0.19.0...v0.20.0) - 2026-11-20
+
+### Added
+
+- *(hardware)* M5Stack 8Angle potentiometer board ([#249](https://github.com/Siryu6/OpenRig/pull/249))
+- *(looper)* fixed loop length in bars ([#246](https://github.com/Siryu6/OpenRig/pull/246))
+
+## [0.19.0](https://github.com/Siryu6/OpenRig/compare/v0.18.0...v0.19.0) - 2026-11-19
+
+### Added
+
+- *(os)* boot messages entry in a hidden GRUB menu on x86_64 ([#244](https://github.com/Siryu6/OpenRig/pull/244))
+
+### Fixed
+
+- *(os)* ship firmware for older Intel Wi-Fi chips on x86_64 ([#241](https://github.com/Siryu6/OpenRig/pull/241))
+
+## [0.18.0](https://github.com/Siryu6/OpenRig/compare/v0.17.1...v0.18.0) - 2026-11-17
+
+### Added
+
+- *(ui)* search the Add effect page as you type ([#238](https://github.com/Siryu6/OpenRig/pull/238))
+
+## [0.17.1](https://github.com/Siryu6/OpenRig/compare/v0.17.0...v0.17.1) - 2026-11-17
+
+### Fixed
+
+- *(os)* let the hotspot give the Wi-Fi card to a network being joined ([#235](https://github.com/Siryu6/OpenRig/pull/235))
+- *(os)* keep chrony's state on /data owned by chrony across updates ([#233](https://github.com/Siryu6/OpenRig/pull/233))
+- *(os)* keep the app's files on /data owned by its user across updates ([#230](https://github.com/Siryu6/OpenRig/pull/230))
+
 ## [0.17.0](https://github.com/Siryu6/OpenRig/compare/v0.16.0...v0.17.0) - 2026-11-16
 
 ### Added

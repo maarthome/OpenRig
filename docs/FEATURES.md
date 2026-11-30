@@ -21,6 +21,19 @@ What OpenRig does, in more technical detail than the
   picture of a catalog plugin also shows on the Add effect page, and stands
   for the block in the rack when it is the gear's face. See
   [STORE.md](STORE.md).
+- **Add effect page** (Rack → +): the built-in blocks, then the installed
+  plugins by family. Family chips and a search field narrow the list. The
+  search keeps the entries holding every word typed, in the name, the
+  maker, the family (Amp & cab, EQ, Other…), the built-in block's
+  description and, for a plugin the store catalog lists, its tags and
+  what inspired it. Case and accents do not count: "echo" finds "Écho".
+  The store and the model lists search the same way. A tap on the field
+  opens the on-screen keyboard. On a computer, or in the web remote, typing
+  anywhere on the page goes to the search (digits and `t` too, instead of
+  the footswitch keys); Backspace erases, Escape clears the search, then
+  closes the page; the arrows move through the results and Return adds the
+  one in focus, the first match after typing. With no match, the page says
+  so and offers to search the store for the same text.
 - **Plugin views**: above an LV2 block's controls, the editor draws an EQ's
   response, a compressor's level curve or a delay's echoes (each with its
   fading tail, over the beats of the tempo), with points to drag, over the sound measured in and out of that block (spectrum, levels).
@@ -267,7 +280,15 @@ What OpenRig does, in more technical detail than the
   and quantize the first recording: stopping it carries on to the end of
   the bar, so the loop is a whole number of bars, or ends on the bar line
   just crossed when the stop comes within an eighth of a beat (100 ms at
-  most) after it. A metronome click can run while recording, playing and
+  most) after it. A fixed length (Free, 1, 2, 4 or 8 bars) ends the first
+  recording by itself, to the sample, on the last bar line counted from
+  the first recorded beat (after the count-in), and the loop plays at once;
+  Stop or Overdub pressed before then choose what follows the end instead
+  (stopped, or overdubbing), Record starts over. Lengths that do not fit
+  the 30 s at the tempo and bar cannot be picked; when a tempo or bar change
+  makes the length set too long, the recording gets the longest length
+  that fits (Free when not even one bar fits), and the length set comes
+  back once it fits again. A metronome click can run while recording, playing and
   overdubbing (the bars are then always quantized). The click has its own
   level, is heard on the main mix and never recorded. The page shows the
   bar and beat large, and the loop's waveform with its bar lines and the
@@ -278,8 +299,8 @@ What OpenRig does, in more technical detail than the
   under a name (the date and time by default) as a WAV file with its bar
   grid in `loops/` of the data directory, and loaded back or deleted from
   the Loops list; a WAV file copied there is listed too, as a free-length
-  loop. The count-in, quantize and click settings are kept with the
-  session.
+  loop. The count-in, quantize, click and length settings are kept with
+  the session.
 - **Resource monitor**: the top bar shows the DSP load (time spent in the
   audio callback vs. the buffer period) and the SoC temperature, coloured
   green / orange / red. Tapping it opens the details: DSP average and peak,
@@ -310,7 +331,7 @@ What OpenRig does, in more technical detail than the
   load. Live: the switches (a press acts like the footswitch), then the
   tempo (press, then turn), tap and the mode. Looper: Record, Overdub,
   Play, Stop, Undo, Clear, Loop ×2, ½ Speed, Loops, the tempo, tap, the
-  bar, count-in, quantize, the click, the click level and the level. Tuner: mute and the reference
+  bar, the length, count-in, quantize, the click, the click level and the level. Tuner: mute and the reference
   pitch. Holding on a main page opens a page switcher (Rack, Presets,
   Live, Tuner, Looper, Settings). Settings → Hardware sets what is wired: from
   no footswitch to 8, the GPIO of each (with a LED that lights while it is
@@ -334,6 +355,20 @@ What OpenRig does, in more technical detail than the
   detent, reverse; it says which addresses answered. Without boards, keys
   `a s d f g h` turn encoders 1–6 (shifted: the other way) and `z x c v b n`
   press them (shifted: hold), on the rack page.
+  The M5Stack 8Angle (0x43) has potentiometers instead: pots 1–5 set the
+  parameters of the strip's page shown across their range (log scale for
+  frequencies, rounded for integers, a list's options first to last, a
+  switch off below the middle and on above), pot 6 picks the page by its
+  position, pots 7–8 are not used, and the board's toggle switch turns the
+  block shown on or off. A pot takes a parameter over only once it reaches
+  its value (pickup): after a page, block, preset or scene change, or a
+  change by touch, MIDI or the remote, nothing jumps. Its LEDs show it:
+  amber when the pot drives its parameter, dim white while it waits to
+  reach the value, off with nothing to drive (the switch's LED is amber
+  when the block is on). The readings are smoothed with a deadband, so a
+  pot left alone sends nothing; the factory presets and model fields stay
+  with touch and encoders. Counts per detent do not apply; reverse flips
+  the pots' direction.
 - **OS image** (`os/`): Buildroot image for the Pi 5 and x86_64 mini PCs,
   `PREEMPT_RT` kernel, read-only system, boot logo, the UI full screen
   without X11 / Wayland, signed A/B updates (RAUC) that roll back when the

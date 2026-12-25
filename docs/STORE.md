@@ -12,7 +12,8 @@ to load in OpenRig. It is built with the `store` feature (on by default).
   loaded, whether or not it comes from the store. The store never touches a
   bundle it did not install.
 - **No account, no tracking.** The device downloads the index and the
-  archives over HTTPS from GitHub releases; it calls no API and sends
+  archives over HTTPS from GitHub releases (post-quantum key exchange
+  X25519MLKEM768 when the server offers it); it calls no API and sends
   nothing about the user.
 
 ## Where things are
@@ -30,7 +31,10 @@ to load in OpenRig. It is built with the `store` feature (on by default).
 | `<data>/store/trusted-keys.pub` | Extra public keys trusted for the index (one per line) |
 
 `<data>/lv2` is loaded even when it is not in `LV2_PATH`; when `LV2_PATH`
-already lists it (the OS image), it is not loaded twice.
+already lists it (the OS image), it is not loaded twice. The plugins
+shipped with the app (OpenRig FX on the OS image, see "Built in") are in
+`lv2/` beside its binary or in `lib/pedalboard/lv2` of its prefix, listed by
+`bundled.json`.
 
 ## The index
 
@@ -62,6 +66,8 @@ from the refresh button.
 | Available | Not on the board | Install |
 | Installed | Installed by the store, same version as the index | Add to the chain, Remove |
 | Update | Installed by the store, another version | Update, Remove |
+| Built in | Shipped with the app, at least as new as the index | Add to the chain |
+| Update (built in) | Shipped with the app, the index has a newer version | Add to the chain, Update |
 | On board / Installed by hand | The plugin URI is loaded but the bundle has no receipt (system plugin or copied by hand) | Add to the chain |
 | Unavailable | No build for this architecture, or the plugin needs a host feature OpenRig lacks | — |
 
@@ -70,7 +76,7 @@ from the refresh button.
 1. The archive for the board (`aarch64` or `x86_64`) is taken from the
    cache, else downloaded to a `.part` file and checked against the size and
    sha256 of the index.
-2. It is unpacked (`tar.gz`, `tar.xz`, or a Debian package `.deb` when a
+2. It is unpacked (`tar.gz`, `tar.xz`, `tar.bz2`, `zip`, or a Debian package `.deb` when a
    project publishes nothing else: its `data.tar.gz` or `data.tar.xz`) into
    a staging folder of `<data>/lv2`: only regular files and folders under `<root>/<bundle>/` are
    kept; links, devices, absolute paths and `..` are refused, and so is a
@@ -115,6 +121,31 @@ accents do not count (`pedalboard::ui::search`). The Add effect page
 searches the installed plugins by the same catalog words, and with no match
 offers *Search the store*: the Store page opens on all families with the
 same text.
+
+## Built in
+
+On the OS image the app ships OpenRig FX (see [OS.md](OS.md), "LV2
+plugins"): `src/plugins/bundled.rs`. Their entries show as *Built in*, never
+with Remove: the app's copy cannot be removed, and rigs that use them work
+without the store. When the index has a newer version, *Update* installs it
+into `<data>/lv2` like any plugin, and it loads instead of the app's.
+
+The same plugin may then be twice on the board; it is listed once, from the
+newest copy:
+
+1. lilv keeps the copy with the higher `lv2:minorVersion` /
+   `lv2:microVersion`;
+2. on a tie, the copy loaded first: the app's, unless the copy of
+   `<data>/lv2` has a receipt of the same package with a newer version, or
+   was copied there by hand (the owner's choice).
+
+A store copy no newer than the app's is ignored, and kept while an update
+is on trial: an app update rolled back to an app without built-in plugins
+still finds it. At the next start of the app with no update on trial (the
+OS launcher sets `PEDALBOARD_UPDATE_SETTLED=1`), it is deleted
+(`bundled::remove_superseded`); copies by hand and newer copies stay. The
+version a rig export records is the one in use (`store::version_in_use`).
+On a desktop the app ships no plugins: nothing changes there.
 
 ## Plugins copied by hand
 

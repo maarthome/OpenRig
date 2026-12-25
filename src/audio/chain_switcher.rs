@@ -12,6 +12,12 @@
 //! latest spec sent before it; commands newer than a chain being built are
 //! replayed on it when it arrives, so no change is lost during a rebuild.
 //!
+//! On a switch, the delays and reverbs of the old chain can spill over:
+//! its input fades out instead of its output, then it keeps running on
+//! silence, with only those blocks and the ones after them, until their
+//! tails die out (see `Spill`). At most two chains spill at once: the
+//! latest, and the one before fading out quickly.
+//!
 //! A chain that panics (a plugin or a model gone wrong) is dropped by the
 //! audio thread, which plays the dry signal and asks the builder for the
 //! same chain again; a chain that keeps failing stays out and the user is
@@ -21,15 +27,17 @@ use anyhow::Result;
 use crossbeam_channel::{bounded, select, unbounded, Receiver, Sender, TrySendError};
 use std::collections::VecDeque;
 use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tracing::{debug, error, info, warn};
 
 use super::dsp_pool;
 use super::latency::EffectsLatency;
-use super::transport::Transport;
+use super::transport::{Position, Transport};
 use crate::midi::RawMidi;
 use crate::plugins::chain::{ChainCommand, ChainIo, ChainSpec, EffectChain};
+use crate::plugins::instance::TAIL_LIMIT_SECONDS;
 use crate::plugins::response::{self, Probe};
 use crate::plugins::Lv2Host;
 
@@ -40,6 +48,8 @@ const MIDI_CAPACITY: usize = 256;
 /// Rebuilds of a chain that panicked, at most, within `REBUILD_WINDOW`
 const MAX_REBUILDS: usize = 3;
 const REBUILD_WINDOW: Duration = Duration::from_secs(60);
+/// Fade of a chain that stops spilling over
+const SPILL_FADE_SECONDS: f32 = 0.01;
 
 /// Crossfade state tracking
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -158,6 +168,22 @@ pub struct ChainControl {
     pub error_rx: Receiver<String>,
     /// Responses to measure on the builder thread (see plugins::response)
     pub probe_tx: Sender<Probe>,
+    /// The tails of a chain left behind by a switch ring out (spillover)
+    pub spillover: Arc<AtomicBool>,
+}
+
+/// A chain left behind by a switch, ringing out on silence
+struct Spill {
+    chain: EffectChain,
+    /// Frames it has spilled over for
+    frames: usize,
+    /// Its level, ramped towards `target` (0: fading out, then dropped)
+    /// by `step` per frame
+    gain: f32,
+    target: f32,
+    step: f32,
+    /// Frames after which it fades out
+    limit: usize,
 }
 
 /// Double-buffered chain switcher with crossfading (owned by the audio thread)
@@ -181,6 +207,19 @@ pub struct ChainSwitcher {
     log: CommandLog,
     /// The musical clock: it keeps running across chain switches
     transport: Transport,
+    /// Where the clock was at the start of the last period processed
+    period_start: Position,
+    /// The switch in progress lets the old chain spill over: its input
+    /// fades out, not its output
+    spills: bool,
+    /// The chain spilling over, and the one before it fading out
+    spill: Option<Spill>,
+    leaving: Option<Spill>,
+    /// Output of a spilling chain (left, right)
+    spill_out: [Box<[f32]>; 2],
+    spill_limit: usize,
+    spill_step: f32,
+    spillover: Arc<AtomicBool>,
 }
 
 impl ChainSwitcher {
@@ -200,6 +239,7 @@ impl ChainSwitcher {
         let (error_tx, error_rx) = unbounded();
         let (rebuild_tx, rebuild_rx) = bounded(1);
         let (probe_tx, probe_rx) = unbounded();
+        let spillover = Arc::new(AtomicBool::new(true));
 
         std::thread::Builder::new()
             .name("chain-builder".to_string())
@@ -219,6 +259,7 @@ impl ChainSwitcher {
                 )
             })?;
 
+        let transport = Transport::new(sample_rate);
         let switcher = Self {
             active: EffectChain::empty(max_block),
             next: None,
@@ -236,7 +277,18 @@ impl ChainSwitcher {
             garbage_tx,
             rebuild_tx,
             log: CommandLog::new(),
-            transport: Transport::new(sample_rate),
+            period_start: transport.position(),
+            transport,
+            spills: false,
+            spill: None,
+            leaving: None,
+            spill_out: [
+                vec![0.0; max_block].into_boxed_slice(),
+                vec![0.0; max_block].into_boxed_slice(),
+            ],
+            spill_limit: (sample_rate * TAIL_LIMIT_SECONDS) as usize,
+            spill_step: 1.0 / (sample_rate * SPILL_FADE_SECONDS).max(1.0),
+            spillover: spillover.clone(),
         };
         info!(
             sample_rate,
@@ -252,19 +304,13 @@ impl ChainSwitcher {
                 midi_tx,
                 error_rx,
                 probe_tx,
+                spillover,
             },
         ))
     }
 
     fn discard(&self, chain: EffectChain) {
-        if let Err(TrySendError::Full(chain)) | Err(TrySendError::Disconnected(chain)) =
-            self.garbage_tx.try_send(chain)
-        {
-            // Should not happen. Dropping would free plugins and join the IR
-            // thread on the audio thread: leak it instead
-            warn_once_leaked();
-            std::mem::forget(chain);
-        }
+        discard(&self.garbage_tx, chain);
     }
 
     /// Apply pending commands and pick up freshly built chains (audio thread)
@@ -288,26 +334,68 @@ impl ChainSwitcher {
             }
         }
 
-        while let Ok(BuiltChain {
+        while let Ok(built) = self.ready_rx.try_recv() {
+            self.arrive(built);
+        }
+    }
+
+    /// A chain the builder finished: brought up to date with the commands
+    /// sent since its spec, it fades in now, or after the switch in
+    /// progress (audio thread)
+    fn arrive(
+        &mut self,
+        BuiltChain {
             generation,
             mut chain,
-        }) = self.ready_rx.try_recv()
-        {
-            for command in self.log.since(generation) {
-                chain.apply(command);
+        }: BuiltChain,
+    ) {
+        for command in self.log.since(generation) {
+            chain.apply(command);
+        }
+        // Its preset's tempo, with the changes since: the clock goes on
+        // from where it is
+        self.transport.set_bpm(chain.bpm());
+        if self.next.is_some() {
+            if let Some(previous) = self.pending.replace(chain) {
+                self.discard(previous);
             }
-            // Its preset's tempo, with the changes since: the clock goes on
-            // from where it is
-            self.transport.set_bpm(chain.bpm());
-            if self.next.is_some() {
-                if let Some(previous) = self.pending.replace(chain) {
-                    self.discard(previous);
-                }
-            } else {
-                self.next = Some(chain);
-                self.crossfade_state.start(self.crossfade_duration_samples);
+        } else {
+            self.next = Some(chain);
+            self.start_switch();
+        }
+    }
+
+    /// Start the crossfade to `next`; the chain playing now spills over if
+    /// spillover is on and it has a tail to play
+    fn start_switch(&mut self) {
+        self.spills = self.spillover.load(Ordering::Relaxed) && self.active.can_spill();
+        self.crossfade_state.start(self.crossfade_duration_samples);
+    }
+
+    /// `chain`, its switch over, spills over; the one spilling before
+    /// fades out, and one still fading goes at once
+    fn start_spill(&mut self, mut chain: EffectChain) {
+        chain.spill();
+        if let Some(mut previous) = self.spill.take() {
+            previous.target = 0.0;
+            if let Some(gone) = self.leaving.replace(previous) {
+                self.discard(gone.chain);
             }
         }
+        self.spill = Some(Spill {
+            chain,
+            frames: 0,
+            gain: 1.0,
+            target: 1.0,
+            step: self.spill_step,
+            limit: self.spill_limit,
+        });
+    }
+
+    /// Where the musical clock was at the start of the last period
+    /// processed, the tempo and taps sent before it applied
+    pub fn period_start(&self) -> Position {
+        self.period_start
     }
 
     /// `process_io` without inputs or sends
@@ -323,7 +411,8 @@ impl ChainSwitcher {
     /// chain's own.
     pub fn process_io(&mut self, left: &mut [f32], right: &mut [f32], io: &mut ChainIo) -> bool {
         self.poll();
-        io.set_start(Some(self.transport.position()));
+        self.period_start = self.transport.position();
+        io.set_start(Some(self.period_start));
         self.transport.advance(left.len());
         let max_block = self.max_block;
         let mut switching = false;
@@ -342,6 +431,7 @@ impl ChainSwitcher {
                     io.part(offset, l.len(), 1.0, 1.0);
                     self.active.process_io(l, r, io);
                 }
+                self.process_spills(l, r, io, offset);
             }
         }));
         if ran.is_err() {
@@ -363,11 +453,14 @@ impl ChainSwitcher {
             )),
             self.next.take(),
             self.pending.take(),
+            self.spill.take().map(|s| s.chain),
+            self.leaving.take().map(|s| s.chain),
         ];
         for chain in chains.into_iter().flatten() {
             self.discard(chain);
         }
         self.crossfade_state = CrossfadeState::new();
+        self.spills = false;
         // Full: a rebuild is already asked for
         let _ = self.rebuild_tx.try_send(());
     }
@@ -381,7 +474,15 @@ impl ChainSwitcher {
         let angle =
             |ahead| self.crossfade_state.progress_after(ahead) * std::f32::consts::FRAC_PI_2;
         let (from, to) = (angle(0), angle(n));
-        io.part(offset, n, from.cos(), to.cos());
+        if self.spills {
+            // The old chain fades out at its input: what it holds goes on
+            for (i, sample) in l.iter_mut().enumerate() {
+                *sample *= angle(i).cos();
+            }
+            io.part(offset, n, 1.0, 1.0);
+        } else {
+            io.part(offset, n, from.cos(), to.cos());
+        }
         let active = &mut self.active;
         match &mut self.next {
             // Both chains at once on two cores, when one of them adds to no
@@ -410,15 +511,25 @@ impl ChainSwitcher {
             None => active.process_io(l, r, io),
         }
 
-        // Equal-power crossfade, per sample
+        // Equal-power crossfade, per sample; spilling over, the old chain
+        // already faded at its input and plays on in full
         for i in 0..n {
             let p = self.crossfade_state.progress() * std::f32::consts::FRAC_PI_2;
-            l[i] = l[i] * p.cos() + next_l[i] * p.sin();
-            r[i] = r[i] * p.cos() + next_r[i] * p.sin();
+            let old = if self.spills { 1.0 } else { p.cos() };
+            l[i] = l[i] * old + next_l[i] * p.sin();
+            r[i] = r[i] * old + next_r[i] * p.sin();
             if self.crossfade_state.advance(1) {
-                // Remaining samples come from the new chain only
-                l[i + 1..n].copy_from_slice(&next_l[i + 1..n]);
-                r[i + 1..n].copy_from_slice(&next_r[i + 1..n]);
+                // Remaining samples come from the new chain (and what the
+                // old one holds)
+                if self.spills {
+                    for j in i + 1..n {
+                        l[j] += next_l[j];
+                        r[j] += next_r[j];
+                    }
+                } else {
+                    l[i + 1..n].copy_from_slice(&next_l[i + 1..n]);
+                    r[i + 1..n].copy_from_slice(&next_r[i + 1..n]);
+                }
                 break;
             }
         }
@@ -426,11 +537,29 @@ impl ChainSwitcher {
         if !self.crossfade_state.is_active() {
             if let Some(next) = self.next.take() {
                 let old = std::mem::replace(&mut self.active, next);
-                self.discard(old);
+                if self.spills {
+                    self.start_spill(old);
+                } else {
+                    self.discard(old);
+                }
             }
+            self.spills = false;
             if let Some(pending) = self.pending.take() {
                 self.next = Some(pending);
-                self.crossfade_state.start(self.crossfade_duration_samples);
+                self.start_switch();
+            }
+        }
+    }
+
+    /// Add what the chains left behind put out, on silence, to `l` and `r`;
+    /// drop those whose tails are over (audio thread)
+    fn process_spills(&mut self, l: &mut [f32], r: &mut [f32], io: &mut ChainIo, offset: usize) {
+        for slot in [&mut self.leaving, &mut self.spill] {
+            let Some(spill) = slot else { continue };
+            if spill.run(l, r, io, offset, &mut self.spill_out) {
+                if let Some(over) = slot.take() {
+                    discard(&self.garbage_tx, over.chain);
+                }
             }
         }
     }
@@ -448,6 +577,62 @@ impl ChainSwitcher {
     #[cfg(test)]
     pub fn is_crossfading(&self) -> bool {
         self.crossfade_state.is_active()
+    }
+}
+
+/// Send `chain` to the builder thread to be dropped (audio thread)
+fn discard(garbage_tx: &Sender<EffectChain>, chain: EffectChain) {
+    if let Err(TrySendError::Full(chain)) | Err(TrySendError::Disconnected(chain)) =
+        garbage_tx.try_send(chain)
+    {
+        // Should not happen. Dropping would free plugins and join the IR
+        // thread on the audio thread: leak it instead
+        warn_once_leaked();
+        std::mem::forget(chain);
+    }
+}
+
+impl Spill {
+    /// Run on silence and add the result to `l` and `r`, at its level;
+    /// returns true once it is over: faded out after its tails are over,
+    /// past its limit, or when a newer chain spills over
+    fn run(
+        &mut self,
+        l: &mut [f32],
+        r: &mut [f32],
+        io: &mut ChainIo,
+        offset: usize,
+        out: &mut [Box<[f32]>; 2],
+    ) -> bool {
+        let (n, step) = (l.len(), self.step);
+        if self.frames > self.limit || self.chain.tails_over() {
+            self.target = 0.0;
+        }
+        let [out_l, out_r] = out;
+        let (out_l, out_r) = (&mut out_l[..n], &mut out_r[..n]);
+        out_l.fill(0.0);
+        out_r.fill(0.0);
+        let end = if self.target < self.gain {
+            (self.gain - step * n as f32).max(self.target)
+        } else {
+            self.target
+        };
+        let mut io = io.without_inputs();
+        io.part(offset, n, self.gain, end);
+        self.chain.process_io(out_l, out_r, &mut io);
+        for ((l, r), (a, b)) in l
+            .iter_mut()
+            .zip(r.iter_mut())
+            .zip(out_l.iter().zip(out_r.iter()))
+        {
+            if self.gain > self.target {
+                self.gain = (self.gain - step).max(self.target);
+            }
+            *l += a * self.gain;
+            *r += b * self.gain;
+        }
+        self.frames += n;
+        self.gain <= 0.0
     }
 }
 
@@ -539,12 +724,12 @@ fn builder_thread(
                 while let Ok(newer) = inbox.probes.try_recv() {
                     probe = newer;
                 }
-                let Probe { uri, values, freqs, done } = probe;
+                let Probe { uri, values, freqs, levels, done } = probe;
                 let measured = catch_unwind(AssertUnwindSafe(|| {
-                    response::measure(&host, &uri, &values, &freqs, sample_rate)
+                    response::measure(&host, &uri, &values, &freqs, &levels, sample_rate)
                 }));
                 match measured {
-                    Ok(Ok(gains)) => done(Some(gains)),
+                    Ok(Ok(measured)) => done(Some(measured)),
                     Ok(Err(e)) => {
                         debug!(error = %e, "Response not measured");
                         done(None);
@@ -650,6 +835,157 @@ mod tests {
         (switcher, control)
     }
 
+    /// A Space block holding a tail: an echo 1000 frames late, then a quiet
+    /// hum that lasts a second
+    fn space_file() -> (std::path::PathBuf, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("pedalboard-spill-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("space.wav");
+        let spec = hound::WavSpec {
+            channels: 1,
+            sample_rate: 48000,
+            bits_per_sample: 32,
+            sample_format: hound::SampleFormat::Float,
+        };
+        let mut writer = hound::WavWriter::create(&path, spec).unwrap();
+        for i in 0..48_000 {
+            let s = match i {
+                1000 => 0.5,
+                i if i > 1000 => 0.01,
+                _ => 0.0,
+            };
+            writer.write_sample(s).unwrap();
+        }
+        writer.finalize().unwrap();
+        (dir, path)
+    }
+
+    /// A chain of `blocks` Space blocks playing `file`, the first one with
+    /// its trails set to `trails` if given
+    fn spaces(
+        generation: u64,
+        blocks: usize,
+        file: &std::path::Path,
+        trails: Option<bool>,
+    ) -> ChainSpec {
+        let ids = 0..blocks;
+        ChainSpec {
+            generation,
+            nodes: ids
+                .clone()
+                .map(|id| ChainNode::Plugin {
+                    instance_id: id,
+                    uri: crate::plugins::scanner::IR_SPACE_URI.to_string(),
+                    enabled: true,
+                    num_inputs: 1,
+                    num_outputs: 1,
+                })
+                .collect(),
+            files: ids.map(|id| (id, file.to_path_buf())).collect(),
+            trails: trails.map(|t| (0, t)).into_iter().collect(),
+            ..Default::default()
+        }
+    }
+
+    /// Plays `input` for `periods` periods of 256 frames; the loudest
+    /// sample out of the last one
+    fn play(switcher: &mut ChainSwitcher, input: f32, periods: usize) -> f32 {
+        let mut loudest = 0.0f32;
+        for _ in 0..periods {
+            let (mut left, mut right) = (vec![input; 256], vec![0.0; 256]);
+            switcher.process(&mut left, &mut right);
+            loudest = left.iter().chain(&right).fold(0.0, |m, s| m.max(s.abs()));
+        }
+        loudest
+    }
+
+    /// Waits for the builder's next chain, hands it over as `poll` would,
+    /// and plays silence through the crossfade, which leaves a chain of
+    /// `len` blocks playing. The audio stands still while the chain is
+    /// built: how long that takes never changes what the tests hear.
+    fn switch_to(switcher: &mut ChainSwitcher, len: usize) {
+        let built = switcher
+            .ready_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("chain never built");
+        switcher.arrive(built);
+        while switcher.is_crossfading() {
+            play(switcher, 0.0, 1);
+        }
+        assert_eq!(switcher.active.len(), len);
+    }
+
+    /// A switcher playing a Space block (trails as given) fed a note, then
+    /// switched to a chain of `next` Space blocks
+    fn ringing_then(
+        trails: Option<bool>,
+        spillover: bool,
+        next: usize,
+    ) -> (ChainSwitcher, ChainControl, std::path::PathBuf) {
+        let host = Arc::new(Lv2Host::demo());
+        let (mut switcher, control) = ChainSwitcher::new(host, 48000.0, 128, 5.0).unwrap();
+        control.spillover.store(spillover, Ordering::Relaxed);
+        let (dir, file) = space_file();
+        control.spec_tx.send(spaces(1, 1, &file, trails)).unwrap();
+        switch_to(&mut switcher, 1);
+        play(&mut switcher, 0.5, 4);
+        control.spec_tx.send(spaces(2, next, &file, None)).unwrap();
+        switch_to(&mut switcher, next);
+        (switcher, control, dir)
+    }
+
+    #[test]
+    fn the_last_preset_rings_out_then_stops() {
+        let (mut switcher, _control, dir) = ringing_then(None, true, 2);
+        // The new chain gets silence: what plays is the old tail
+        assert!(switcher.spill.is_some());
+        assert!(play(&mut switcher, 0.0, 20) > 1e-4, "the tail rings on");
+        // The hum lasts a second, then 0.5 s of silence: over
+        play(&mut switcher, 0.0, 48000 * 2 / 256);
+        assert!(switcher.spill.is_none(), "dropped once its tail is over");
+        assert!(play(&mut switcher, 0.0, 2) < 1e-6);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn no_spillover_without_trails_or_when_turned_off() {
+        for (trails, spillover) in [(Some(false), true), (None, false)] {
+            let (mut switcher, _control, dir) = ringing_then(trails, spillover, 2);
+            assert!(switcher.spill.is_none());
+            assert!(play(&mut switcher, 0.0, 20) < 1e-6, "cut at the switch");
+            std::fs::remove_dir_all(dir).ok();
+        }
+    }
+
+    #[test]
+    fn a_new_switch_while_spilling_fades_the_older_one_out() {
+        let (mut switcher, control, dir) = ringing_then(None, true, 2);
+        play(&mut switcher, 0.5, 4);
+        // Third preset: the second spills over, the first fades out
+        let file = dir.join("space.wav");
+        control.spec_tx.send(spaces(3, 3, &file, None)).unwrap();
+        switch_to(&mut switcher, 3);
+        assert_eq!(switcher.spill.as_ref().map(|s| s.chain.len()), Some(2));
+        assert!(switcher.leaving.is_some());
+        play(&mut switcher, 0.0, 4);
+        assert!(switcher.leaving.is_none(), "faded out in 10 ms");
+        assert!(switcher.spill.is_some());
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn a_spill_that_never_ends_fades_after_the_limit() {
+        let (mut switcher, _control, dir) = ringing_then(None, true, 2);
+        if let Some(spill) = &mut switcher.spill {
+            spill.limit = 4096;
+        }
+        play(&mut switcher, 0.0, 10);
+        assert!(switcher.spill.is_some());
+        play(&mut switcher, 0.0, 20);
+        assert!(switcher.spill.is_none());
+        std::fs::remove_dir_all(dir).ok();
+    }
+
     #[test]
     fn switches_to_a_new_chain() {
         let (mut switcher, _control) = with_reverb();
@@ -671,37 +1007,22 @@ mod tests {
         assert!(!switcher.process(&mut left, &mut right));
     }
 
-    /// Plays until the active chain has `len` blocks
-    fn wait_for(switcher: &mut ChainSwitcher, len: usize) {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while switcher.active.len() != len {
-            assert!(Instant::now() < deadline, "chain never arrived");
-            let (mut left, mut right) = (vec![0.5; 256], vec![0.0; 256]);
-            switcher.process(&mut left, &mut right);
-            std::thread::sleep(Duration::from_millis(5));
-        }
-    }
-
     #[test]
     fn a_chain_that_panicked_is_built_again_a_few_times() {
         let (mut switcher, control) = with_reverb();
-        wait_for(&mut switcher, 1);
+        switch_to(&mut switcher, 1);
         for _ in 0..MAX_REBUILDS {
             // What the audio thread does after a panic
             switcher.drop_chains();
             assert!(switcher.active.is_empty());
-            wait_for(&mut switcher, 1);
+            switch_to(&mut switcher, 1);
         }
         // Once more within the window: it stays out, and the user is told
         switcher.drop_chains();
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let message = loop {
-            if let Ok(message) = control.error_rx.try_recv() {
-                break message;
-            }
-            assert!(Instant::now() < deadline, "failure never reported");
-            std::thread::sleep(Duration::from_millis(5));
-        };
+        let message = control
+            .error_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("failure never reported");
         assert!(message.contains("keeps failing"));
         assert!(switcher.active.is_empty());
     }

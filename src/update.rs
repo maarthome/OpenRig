@@ -24,6 +24,7 @@ use tracing::warn;
 
 use crate::download::{save, Expected};
 use crate::system_config::{request_state, send_request};
+use crate::version::is_newer;
 
 /// Latest release of the official repository
 pub const RELEASES_URL: &str = "https://api.github.com/repos/Siryu6/OpenRig/releases/latest";
@@ -172,44 +173,6 @@ pub struct Check {
     pub plan: Plan,
 }
 
-/// True if `candidate` is a newer version than `current` (x.y.z, a
-/// pre-release such as 1.0.0-rc.1 comes before 1.0.0)
-pub fn is_newer(candidate: &str, current: &str) -> bool {
-    match (parse_version(candidate), parse_version(current)) {
-        (Some(a), Some(b)) => a > b,
-        _ => false,
-    }
-}
-
-/// A version, in the order of semantic versioning: a pre-release comes
-/// before its release, pre-releases by their identifiers (numbers before
-/// words, numbers by value)
-type Version = (u64, u64, u64, bool, Vec<(u64, String)>);
-
-fn parse_version(v: &str) -> Option<Version> {
-    let v = v.strip_prefix('v').unwrap_or(v);
-    let v = v.split('+').next()?;
-    let (core, pre) = match v.split_once('-') {
-        Some((core, pre)) => (core, Some(pre)),
-        None => (v, None),
-    };
-    let mut parts = core.split('.').map(|p| p.parse::<u64>().ok());
-    let (major, minor, patch) = (parts.next()??, parts.next()??, parts.next()??);
-    if parts.next().is_some() {
-        return None;
-    }
-    let identifiers = pre
-        .unwrap_or_default()
-        .split('.')
-        .filter(|i| !i.is_empty())
-        .map(|i| match i.parse::<u64>() {
-            Ok(n) => (n, String::new()),
-            Err(_) => (u64::MAX, i.to_string()),
-        })
-        .collect();
-    Some((major, minor, patch, pre.is_none(), identifiers))
-}
-
 /// Compare with the latest release and pick what to install. `system` is
 /// the running pedalboard OS (`None` elsewhere); `manifest` reads a
 /// release's manifest for it.
@@ -280,26 +243,14 @@ pub fn check(app_version: &str, system: Option<&System>) -> Result<Check> {
     Ok(Check { release, plan })
 }
 
-fn agent(body_timeout: Duration) -> ureq::Agent {
-    ureq::Agent::config_builder()
-        // A test server set by the system may be plain HTTP
-        .https_only(std::env::var_os(URL_ENV).is_none())
-        .timeout_connect(Some(Duration::from_secs(10)))
-        .timeout_recv_response(Some(Duration::from_secs(20)))
-        .timeout_recv_body(Some(body_timeout))
-        .http_status_as_error(false)
-        .user_agent(concat!("openrig/", env!("CARGO_PKG_VERSION")))
-        .build()
-        .into()
-}
-
 fn get(url: &str) -> Result<ureq::http::Response<ureq::Body>> {
     fetch(url, Duration::from_secs(20))
 }
 
 fn fetch(url: &str, body_timeout: Duration) -> Result<ureq::http::Response<ureq::Body>> {
-    let response = agent(body_timeout)
-        .get(url)
+    // A test server set by the system may be plain HTTP
+    let agent = crate::https::agent(std::env::var_os(URL_ENV).is_none());
+    let response = crate::https::body_timeout(agent.get(url), body_timeout)
         .header("Accept", "application/vnd.github+json")
         .call()
         .map_err(|e| anyhow!("Cannot reach GitHub: {e}"))?;
@@ -446,21 +397,6 @@ mod tests {
         "openrig-os-0.2.0-rpi5.raucb",
         "openrig-os-0.2.0-rpi5-app.raucb",
     ];
-
-    #[test]
-    fn versions() {
-        assert!(is_newer("0.2.0", "0.1.9"));
-        assert!(is_newer("v1.0.0", "0.9.0"));
-        assert!(is_newer("1.0.0", "1.0.0-rc.1"));
-        assert!(!is_newer("1.0.0-rc.1", "1.0.0"));
-        assert!(is_newer("1.0.0-rc.10", "1.0.0-rc.2"));
-        assert!(is_newer("1.0.0-rc.1", "1.0.0-alpha"));
-        assert!(!is_newer("0.1.0", "0.1.0"));
-        assert!(!is_newer("0.1.0", "0.2.0"));
-        // A development version is never compared
-        assert!(!is_newer("0.2.0", "0dc5263-dirty"));
-        assert!(!is_newer("garbage", "0.1.0"));
-    }
 
     #[test]
     fn system_file() {

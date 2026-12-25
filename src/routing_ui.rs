@@ -4,7 +4,9 @@
 //! the last one, so a knob drag writes the file once; the send and return
 //! blocks are set in the rack, like any block.
 //! Each output or pair has a global EQ and a limiter, edited in a panel over
-//! the view (OutputMaster in ui/pages/routing_view.slint).
+//! the view (OutputMaster in ui/pages/routing_view.slint). Named EQ settings
+//! (profiles, in eq-profiles.json) can be saved from any output and recalled
+//! on any other.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -14,11 +16,13 @@ use std::time::Duration;
 use slint::{ComponentHandle, Model, ModelRc, Timer, TimerMode, VecModel, Weak};
 use tracing::error;
 
+use pedalboard::audio::eq_profiles::EqProfiles;
 use pedalboard::audio::master::{self, Limiter, OutputEq, BANDS, BAND_KINDS};
 use pedalboard::audio::routing::{Fold, PortMeter, Routing, RoutingControl, Source, MAX_PORTS};
 use pedalboard::audio::{AudioEngine, ChainNode};
 use pedalboard::state::{AppState, EffectChainState};
 use pedalboard::ui::slint_bridge::{meter_position, METER_FLOOR_DB};
+use pedalboard::ui::text::{decibels, hertz};
 
 use pedalboard::plugins::scanner::{self, ret, send};
 
@@ -63,6 +67,14 @@ impl Default for MasterEdit {
     }
 }
 
+/// The EQ profiles, and the one last recalled or saved: offered as the name
+/// when saving again after a change
+#[derive(Debug, Default)]
+struct Profiles {
+    saved: EqProfiles,
+    last: Option<String>,
+}
+
 struct Editor {
     routing: Routing,
     control: RoutingControl,
@@ -70,6 +82,7 @@ struct Editor {
     rows: Rc<VecModel<RoutingOutput>>,
     saver: Timer,
     master: MasterEdit,
+    profiles: Profiles,
 }
 
 impl Drop for Editor {
@@ -146,6 +159,63 @@ impl Context {
         }
     }
 
+    /// Change the EQ profiles: saved at once (a tap, not a drag) and shown.
+    /// Returns the error to show, empty when done.
+    fn profiles(
+        &self,
+        edit: impl FnOnce(&mut Profiles, Option<&OutputEq>) -> anyhow::Result<()>,
+    ) -> String {
+        let Some(app) = self.app.upgrade() else {
+            return String::new();
+        };
+        let Some(mut editor) = crate::borrow_page(&self.editor, "Routing editor") else {
+            return String::new();
+        };
+        let editor = &mut *editor;
+        let eq = editor
+            .master
+            .port
+            .and_then(|p| editor.routing.strip(p))
+            .map(|s| s.eq);
+        let (saved, last) = (editor.profiles.saved.clone(), editor.profiles.last.clone());
+        let result = edit(&mut editor.profiles, eq.as_ref()).and_then(|()| {
+            match editor.profiles.saved == saved {
+                true => Ok(()),
+                false => editor.profiles.saved.save(&pedalboard::state::data_dir()),
+            }
+        });
+        // Not saved: the list stays as the file has it
+        if result.is_err() {
+            editor.profiles.saved = saved;
+            editor.profiles.last = last;
+        }
+        show_master(&app, editor);
+        match result {
+            Ok(()) => String::new(),
+            Err(e) => {
+                error!(error = format_args!("{e:#}"), "EQ profiles not changed");
+                format!("{e:#}")
+            }
+        }
+    }
+
+    /// Recall a profile on the strip the panel shows
+    fn recall(&self, name: &str) {
+        let profile = {
+            let Ok(mut editor) = self.editor.try_borrow_mut() else {
+                return;
+            };
+            let Some(profile) = editor.profiles.saved.get(name).cloned() else {
+                return;
+            };
+            editor.profiles.last = Some(profile.name.clone());
+            profile
+        };
+        self.eq(|eq, _| *eq = profile.recalled());
+        // Shown even if the EQ was already so (the name offered changed)
+        self.panel(|_| {});
+    }
+
     /// Change its limiter
     fn limiter(&self, edit: impl FnOnce(&mut Limiter)) {
         if let Some((port, _)) = self.edited() {
@@ -180,18 +250,6 @@ fn frequency_at(x: f32) -> f32 {
     }
 }
 
-fn freq_text(f: f32) -> String {
-    if f >= 1000.0 {
-        format!("{:.1} kHz", f / 1000.0)
-    } else {
-        format!("{f:.0} Hz")
-    }
-}
-
-fn db_text(db: f32) -> String {
-    format!("{}{db:.1} dB", if db > 0.0 { "+" } else { "" })
-}
-
 /// Show the EQ / limiter panel of the strip edited, or hide it
 fn show_master(app: &App, editor: &Editor) {
     let global = app.global::<OutputMaster>();
@@ -214,6 +272,13 @@ fn show_master(app: &App, editor: &Editor) {
     let values = strip.eq.bands()[band];
     let kind = BAND_KINDS[band].0;
     let limiter = strip.limiter;
+    // The profile the output plays: none while its EQ is off
+    let profile = strip
+        .eq
+        .on
+        .then(|| editor.profiles.saved.matching(&strip.eq))
+        .flatten()
+        .map(|p| p.name.clone());
     let view = RoutingMaster {
         shown: true,
         port: port as i32,
@@ -225,20 +290,39 @@ fn show_master(app: &App, editor: &Editor) {
         has_gain: kind.has_gain(),
         has_q: kind.has_q(),
         freq: freq::x(values.freq),
-        freq_text: freq_text(values.freq).into(),
+        freq_text: hertz(values.freq).into(),
         gain: values.gain_db,
-        gain_text: db_text(values.gain_db).into(),
+        gain_text: decibels(values.gain_db).into(),
         q: values.q,
         q_text: format!("{:.2}", values.q).into(),
         limiter_on: limiter.on,
         ceiling: limiter.ceiling_db,
-        ceiling_text: db_text(limiter.ceiling_db).into(),
+        ceiling_text: decibels(limiter.ceiling_db).into(),
         release: release_position(limiter.release_ms),
         release_text: format!("{:.0} ms", limiter.release_ms).into(),
         latency_text: format!("{} ms", master::LOOKAHEAD_MS).into(),
+        profile: profile.clone().unwrap_or_default().into(),
+        profile_draft: profile
+            .or_else(|| {
+                let last = editor.profiles.last.as_deref()?;
+                Some(editor.profiles.saved.get(last)?.name.clone())
+            })
+            .unwrap_or_default()
+            .into(),
     };
     if global.get_edit() != view {
         global.set_edit(view);
+    }
+    let names: Vec<slint::SharedString> = editor
+        .profiles
+        .saved
+        .profiles
+        .iter()
+        .map(|p| p.name.as_str().into())
+        .collect();
+    let shown = global.get_profiles();
+    if shown.iter().ne(names.iter().cloned()) {
+        global.set_profiles(model(names));
     }
     let (eq, points) = eq_curve(&strip.eq, edit.aspect);
     if global.get_eq() != eq {
@@ -338,6 +422,40 @@ fn setup_master(app: &App, context: &Context) {
         })
     });
     let c = context.clone();
+    global.on_recall_profile(move |name| c.recall(&name));
+    let c = context.clone();
+    global.on_save_profile(move |name| {
+        c.profiles(|p, eq| {
+            let Some(eq) = eq else {
+                anyhow::bail!("No output is being edited");
+            };
+            p.last = Some(p.saved.save_as(&name, eq)?);
+            Ok(())
+        })
+        .into()
+    });
+    let c = context.clone();
+    global.on_rename_profile(move |from, to| {
+        c.profiles(|p, _| {
+            let to = p.saved.rename(&from, &to)?;
+            if p.last
+                .as_deref()
+                .is_some_and(|l| l.to_lowercase() == from.to_lowercase())
+            {
+                p.last = Some(to);
+            }
+            Ok(())
+        })
+        .into()
+    });
+    let c = context.clone();
+    global.on_delete_profile(move |name| {
+        c.profiles(|p, _| {
+            p.saved.delete(&name);
+            Ok(())
+        });
+    });
+    let c = context.clone();
     global.on_toggle_band(move |band| {
         let band = (band.max(0) as usize).min(BANDS - 1);
         c.panel(|m| m.band = band);
@@ -372,6 +490,10 @@ pub fn setup(app: &App, state: &Arc<AppState>, engine: Option<&AudioEngine>) -> 
             rows,
             saver: Timer::default(),
             master: MasterEdit::default(),
+            profiles: Profiles {
+                saved: EqProfiles::load(&pedalboard::state::data_dir()),
+                last: None,
+            },
         })),
     };
     setup_master(app, &context);
@@ -571,7 +693,7 @@ fn show(
 
 /// One line at the top of the Routing view
 fn summary(routing: &Routing, inputs: usize, outputs: usize) -> String {
-    let plural = |n: usize, what: &str| format!("{n} {what}{}", if n == 1 { "" } else { "s" });
+    use pedalboard::ui::text::plural;
     let mut used: Vec<usize> = routing
         .strips
         .iter()

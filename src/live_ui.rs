@@ -88,6 +88,32 @@ pub fn setup(app: &App, state: &Arc<AppState>) {
         refresh(&app, &st);
     });
     let (weak, st) = (app.as_weak(), state.clone());
+    app.on_move_scene(move |from, to| {
+        if let (Some(app), Ok(from), Ok(to)) =
+            (weak.upgrade(), usize::try_from(from), usize::try_from(to))
+        {
+            report(&app, st.move_scene(from, to));
+            refresh(&app, &st);
+        }
+    });
+    let (weak, st) = (app.as_weak(), state.clone());
+    app.on_copy_scene(move |from, to| {
+        if let (Some(app), Ok(from), Ok(to)) =
+            (weak.upgrade(), usize::try_from(from), usize::try_from(to))
+        {
+            report(&app, st.copy_scene(from, to));
+            // Onto the scene played, the blocks change (refreshes this page)
+            crate::refresh_chain(&app, &st);
+        }
+    });
+    let (weak, st) = (app.as_weak(), state.clone());
+    app.on_clear_scene(move |slot| {
+        if let (Some(app), Ok(slot)) = (weak.upgrade(), usize::try_from(slot)) {
+            report(&app, st.clear_scene(slot));
+            refresh(&app, &st);
+        }
+    });
+    let (weak, st) = (app.as_weak(), state.clone());
     app.on_assign_stomp(move |slot, choice| {
         let Some(app) = weak.upgrade() else { return };
         if let Ok(slot) = usize::try_from(slot) {
@@ -228,15 +254,17 @@ pub(crate) fn action(app: &App, state: &AppState, slot: usize) {
     }
 }
 
-/// CC 49–56: a momentary stomp switch is down while the value is high, up
-/// when it goes low; any value presses the other switches
+/// CC 49–56, see `pedalboard::midi::switch_move`
+#[cfg(feature = "midi")]
 pub(crate) fn midi_switch(app: &App, state: &AppState, slot: usize, high: bool) {
+    use pedalboard::midi::{switch_move, SwitchMove};
     let momentary = state.live_settings().mode == FootswitchMode::Stomp
         && state.stomp(slot).is_some_and(|(_, mode)| mode.momentary);
-    if !high && (momentary || is_held(slot)) {
-        release(app, state, slot);
-    } else if high || !momentary {
-        action(app, state, slot);
+    let release_sent = state.midi_settings().switch_release;
+    match switch_move(high, momentary || is_held(slot), release_sent) {
+        SwitchMove::Press => action(app, state, slot),
+        SwitchMove::Release => release(app, state, slot),
+        SwitchMove::Nothing => {}
     }
 }
 
@@ -475,7 +503,7 @@ pub fn refresh(app: &App, state: &AppState) {
                 }
             })
             .collect(),
-        FootswitchMode::Setlist => views::scene_slot_views(state)
+        FootswitchMode::Setlist => views::setlist_slot_views(state)
             .into_iter()
             .take(SCENE_COUNT)
             .map(|s| LiveTile {
@@ -509,5 +537,6 @@ pub fn refresh(app: &App, state: &AppState) {
             .into(),
     );
     app.set_tap_switch(live.tap_switch);
+    app.set_bottom_row_first(live.bottom_row_first);
     app.set_stomp_choices(model(choices));
 }

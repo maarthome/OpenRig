@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use tracing::{debug, info};
 
-use super::snapshot::{PluginConfig, Preset};
+use super::snapshot::Preset;
 use super::store;
 
 /// Presets saved in a directory, one file each
@@ -47,19 +47,6 @@ impl PresetManager {
         Ok(())
     }
 
-    /// Create a preset from plugin configs and make it the current one
-    pub fn create_preset(
-        &mut self,
-        name: String,
-        plugins: Vec<PluginConfig>,
-        stereo_mode: bool,
-    ) -> Result<String> {
-        let mut preset = Preset::new(name);
-        preset.plugins = plugins;
-        preset.stereo_mode = stereo_mode;
-        self.add_preset(preset)
-    }
-
     /// Save a new preset and make it the current one
     pub fn add_preset(&mut self, preset: Preset) -> Result<String> {
         let id = preset.id.clone();
@@ -78,6 +65,11 @@ impl PresetManager {
         self.current_preset_id = Some(id.to_string());
         debug!(name = %preset.name, "Preset made current");
         Ok(preset)
+    }
+
+    /// No current preset: the chain played was never saved
+    pub fn clear_current(&mut self) {
+        self.current_preset_id = None;
     }
 
     pub fn delete_preset(&mut self, id: &str) -> Result<()> {

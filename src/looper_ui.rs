@@ -1,7 +1,7 @@
-//! Looper page: what it shows (state, bar and beat, waveform), and its
-//! keys beyond the transport (wired in `setup_callbacks`): multiply, half
-//! speed and the saved loops. Saving and loading run on a worker thread;
-//! the audio thread only ever sees the finished layer.
+//! Looper page: what it shows (state, bar and beat, waveform), its
+//! transport keys and settings, multiply, half speed and the saved loops.
+//! Saving and loading run on a worker thread; the audio thread only ever
+//! sees the finished layer.
 
 use std::cell::{Cell, RefCell};
 use std::path::Path;
@@ -28,6 +28,7 @@ thread_local! {
 }
 
 pub fn setup(app: &App, state: &Arc<AppState>) {
+    transport(app, state);
     macro_rules! on {
         ($setter:ident, |$app:ident, $state:ident $(, $arg:ident)*| $body:expr) => {{
             let (weak, st) = (app.as_weak(), state.clone());
@@ -116,11 +117,7 @@ fn show_loops(app: &App, loops: Vec<SavedLoop>) {
                 0 => time(l.seconds),
                 bars => format!(
                     "{} · {} BPM {} · {}",
-                    if bars == 1 {
-                        "1 bar".into()
-                    } else {
-                        format!("{bars} bars")
-                    },
+                    pedalboard::ui::text::plural(bars, "bar"),
                     l.bpm.round(),
                     signature(l.beats_per_bar),
                     time(l.seconds)
@@ -191,19 +188,12 @@ fn load(app: &App, state: &Arc<AppState>, id: String) {
 
 /// Refresh the page from the looper (every poll)
 pub fn poll(app: &App, state: &AppState) {
-    // (copied out in one lock: the audio thread skips the looper for a
-    // cycle when the lock is taken)
-    let bpm = state.tempo();
-    let (status, wave, longest) = {
-        let looper = state.looper.locked();
-        let status = looper.status();
-        let changed = WAVE_SHOWN.get() != status.wave_version;
-        (
-            status,
-            changed.then(|| looper.waveform()),
-            looper.longest_length(bpm),
-        )
+    // Published by the looper: never its lock, which would make the audio
+    // thread skip the loop for a block
+    let Some(status) = state.looper_monitor.status() else {
+        return;
     };
+    let longest = status.longest_length(state.tempo());
     app.set_looper_state(match status.state {
         Engine::Stopped => LooperState::Stopped,
         Engine::CountIn => LooperState::CountIn,
@@ -224,9 +214,15 @@ pub fn poll(app: &App, state: &AppState) {
     app.set_looper_longest_length(longest as i32);
     app.set_looper_half_speed(status.half_speed);
     app.set_looper_can_double(status.can_double);
-    if let Some(wave) = wave {
-        WAVE_SHOWN.set(status.wave_version);
-        show_wave(app, &scaled(wave));
+    if WAVE_SHOWN.get() != status.wave_version {
+        // The overview of a recording is published less often than the
+        // status: shown when one newer than the shown one is there
+        if let Some((version, wave)) = state.looper_monitor.waveform() {
+            if version != WAVE_SHOWN.get() {
+                WAVE_SHOWN.set(version);
+                show_wave(app, &scaled(wave));
+            }
+        }
     }
 }
 
@@ -258,6 +254,55 @@ fn show_wave(app: &App, wave: &[f32]) {
             }
         }
     });
+}
+
+/// The transport keys, the level and the count-in, quantization, click
+/// and length settings
+fn transport(app: &App, state: &Arc<AppState>) {
+    app.set_looper_level(state.looper.locked().level());
+    show_looper_settings(app, state);
+    // (controls run at the current tempo: a recording takes it for its bars)
+    let with_looper = |f: fn(&mut pedalboard::audio::Looper)| {
+        let state = state.clone();
+        move || state.looper_control(f)
+    };
+    app.on_looper_record(with_looper(|l| l.record()));
+    app.on_looper_play(with_looper(|l| l.play()));
+    app.on_looper_stop(with_looper(|l| l.stop()));
+    app.on_looper_overdub(with_looper(|l| l.overdub()));
+    app.on_looper_undo(with_looper(|l| l.undo()));
+    app.on_looper_clear(with_looper(|l| l.clear()));
+    let looper = state.looper.clone();
+    app.on_looper_level_changed(move |level| {
+        pedalboard::audio::Looper::control(&looper, |l| l.set_level(level))
+    });
+    on!(
+        app,
+        state,
+        on_looper_settings_changed,
+        |app, state, beats, count_in, quantize, click, click_level, length| {
+            state.set_looper_settings(pedalboard::audio::LooperSettings {
+                beats_per_bar: beats.clamp(0, u8::MAX as i32) as u8,
+                count_in,
+                quantize,
+                click,
+                click_level,
+                length_bars: length.clamp(0, u8::MAX as i32) as u8,
+            });
+            show_looper_settings(&app, state);
+        }
+    );
+}
+
+/// Show the count-in, quantization, click and length settings of the looper
+fn show_looper_settings(app: &App, state: &AppState) {
+    let settings = state.looper_settings();
+    app.set_looper_beats_per_bar(settings.beats_per_bar as i32);
+    app.set_looper_count_in(settings.count_in);
+    app.set_looper_quantize(settings.quantize);
+    app.set_looper_click(settings.click);
+    app.set_looper_click_level(settings.click_level);
+    app.set_looper_length_bars(settings.length_bars as i32);
 }
 
 #[cfg(test)]

@@ -13,6 +13,8 @@
 //! | CC 0 (Bank Select MSB) | Group of 128 presets in the preset list: PC n then loads preset 128 × group + n |
 //! | CC 32 (Bank Select LSB) | 0: leave the setlist (PC addresses the preset list); n: load setlist n |
 //! | CC 49–53, 54–56 | Footswitches 1–5, 6–8 (what they do depends on the Live mode; a momentary stomp switch is down at 64–127, up at 0–63) |
+//! | CC 57 | Navigate, like the encoder: relative, 65–127 = 1–63 steps right, 0–63 = 64–1 steps left |
+//! | CC 58 | Navigate, like the encoder's button: down at 64–127, up at 0–63; released quickly = select, held = back |
 //! | CC 60 | Looper: 0–63 overdub, 64–127 record |
 //! | CC 61 | Looper: 0–63 stop, 64–127 play |
 //! | CC 63 | Looper: undo (64–127) |
@@ -20,6 +22,7 @@
 //! | CC 66 | Looper: 0–63 full speed, 64–127 half speed |
 //! | CC 68 | Tuner on / off |
 //! | CC 69 | Scene: 0–7 scene 1–8, 8 next, 9 previous |
+//! | CC 70 | Metronome: 0–63 off, 64–127 on (a CC Helix leaves free) |
 //! | CC 71 | Footswitch mode: 0 Stomp, 2 Setlist, 3 Scenes, 4 next, 5 previous |
 //! | CC 72 | Preset: 0–63 previous, 64–127 next |
 //! | MIDI clock | Tempo (when enabled) |
@@ -47,6 +50,15 @@ pub struct MidiSettings {
     /// Follow the tempo of an incoming MIDI clock
     #[serde(default = "yes")]
     pub clock: bool,
+    /// CC of the expression pedal, assigned to the pedal of the blocks
+    /// that have one (see `state::expression`)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expression: Option<u8>,
+    /// The controller sends CC49–56 at 0–63 when a switch comes up: a
+    /// latching switch then acts on the press only. Off (Helix-style),
+    /// every message of a latching switch is a press
+    #[serde(default)]
+    pub switch_release: bool,
 }
 
 impl Default for MidiSettings {
@@ -54,6 +66,8 @@ impl Default for MidiSettings {
         Self {
             channel: OMNI,
             clock: true,
+            expression: None,
+            switch_release: false,
         }
     }
 }
@@ -86,6 +100,30 @@ pub enum MidiMessage {
     Start,
     Continue,
     Stop,
+}
+
+/// What a footswitch CC (49–56) does to its switch
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SwitchMove {
+    Press,
+    Release,
+    Nothing,
+}
+
+/// A footswitch CC at a `high` (64–127) or low value. A momentary switch
+/// (or one `held` down) is down while the value is high and up when it
+/// goes low. For the other switches, every message is a press (Helix-style
+/// controllers send one message per press, alternating values), unless the
+/// controller sends a release (`release_sent`): the low value is then the
+/// switch coming up, and is ignored.
+pub fn switch_move(high: bool, held: bool, release_sent: bool) -> SwitchMove {
+    if !high && held {
+        SwitchMove::Release
+    } else if high || !release_sent {
+        SwitchMove::Press
+    } else {
+        SwitchMove::Nothing
+    }
 }
 
 /// Decode one complete message (status byte first); None for the others
@@ -188,11 +226,17 @@ pub enum MidiAction {
     /// MIDI Start: the transport goes back to the first beat of a bar
     Start,
     Tuner,
+    /// The metronome on (true) or off
+    Metronome(bool),
     Scene(usize),
     SceneStep(Step),
     Mode(FootswitchMode),
     ModeStep(Step),
     PresetStep(Step),
+    /// CC 57: turn the navigation by n steps (negative: left)
+    Navigate(i8),
+    /// CC 58: the navigation button, and whether it is down (64–127)
+    NavigateButton(bool),
     /// A CC with no global meaning, for the learned assignments
     Controller {
         controller: u8,
@@ -205,6 +249,10 @@ pub const CC_BANK_MSB: u8 = 0;
 /// Bank Select LSB, used by Helix and Quad Cortex to pick a setlist
 pub const CC_BANK: u8 = 32;
 pub const CC_FOOTSWITCH: std::ops::RangeInclusive<u8> = 49..=56;
+/// UI navigation, for boards with no touch screen or encoder: a relative
+/// knob (64 = no move) and a button, sent as the encoder's key presses
+pub const CC_NAVIGATE: u8 = 57;
+pub const CC_NAVIGATE_BUTTON: u8 = 58;
 pub const CC_LOOPER_RECORD: u8 = 60;
 pub const CC_LOOPER_PLAY: u8 = 61;
 pub const CC_LOOPER_PLAY_ONCE: u8 = 62;
@@ -215,6 +263,8 @@ pub const CC_LOOPER_SPEED: u8 = 66;
 pub const CC_LOOPER_BLOCK: u8 = 67;
 pub const CC_TUNER: u8 = 68;
 pub const CC_SCENE: u8 = 69;
+/// Not used by Helix (reserved there for global commands)
+pub const CC_METRONOME: u8 = 70;
 pub const CC_MODE: u8 = 71;
 pub const CC_PRESET_STEP: u8 = 72;
 
@@ -229,15 +279,28 @@ pub fn global_name(controller: u8) -> &'static str {
     match controller {
         CC_BANK_MSB | CC_BANK => "bank select",
         49..=56 => "footswitches",
+        CC_NAVIGATE | CC_NAVIGATE_BUTTON => "navigation",
         CC_LOOPER_RECORD..=CC_LOOPER_UNDO | CC_LOOPER_REVERSE..=CC_LOOPER_BLOCK => "the looper",
         CC_TAP => "tap tempo",
         CC_TUNER => "the tuner",
         CC_SCENE => "scenes",
+        CC_METRONOME => "the metronome",
         CC_MODE => "the footswitch mode",
         CC_PRESET_STEP => "presets",
         120..=127 => "channel mode messages",
         _ => "future global commands",
     }
+}
+
+/// The expression pedal setting `steps` away from `current`, through no
+/// pedal then the CCs a block can learn
+pub fn expression_step(current: Option<u8>, steps: i32) -> Option<u8> {
+    let choices: Vec<Option<u8>> = std::iter::once(None)
+        .chain((0..=127u8).filter(|&cc| !is_global(cc)).map(Some))
+        .collect();
+    let at = choices.iter().position(|&c| c == current).unwrap_or(0) as i32;
+    let to = (at + steps).clamp(0, choices.len() as i32 - 1);
+    choices[to as usize]
 }
 
 /// The action for `message`, if it is on the channel listened to
@@ -274,6 +337,7 @@ pub fn action(message: MidiMessage, settings: &MidiSettings) -> Option<MidiActio
             CC_LOOPER_SPEED => Some(MidiAction::Looper(LooperAction::HalfSpeed(high(value)))),
             CC_TAP if high(value) => Some(MidiAction::Tap),
             CC_TUNER => Some(MidiAction::Tuner),
+            CC_METRONOME => Some(MidiAction::Metronome(high(value))),
             CC_SCENE => match value {
                 0..=7 => Some(MidiAction::Scene(value as usize)),
                 8 => Some(MidiAction::SceneStep(Step::Next)),
@@ -293,11 +357,23 @@ pub fn action(message: MidiMessage, settings: &MidiSettings) -> Option<MidiActio
             } else {
                 Step::Previous
             })),
+            CC_NAVIGATE => match navigation_steps(value) {
+                0 => None,
+                steps => Some(MidiAction::Navigate(steps)),
+            },
+            CC_NAVIGATE_BUTTON => Some(MidiAction::NavigateButton(high(value))),
             c if is_global(c) => None,
             controller => Some(MidiAction::Controller { controller, value }),
         },
         _ => None,
     }
+}
+
+/// Steps of a relative knob (binary offset, as most controllers send in
+/// their relative mode): 64 is no move, 65–127 turn right by 1–63, 0–63
+/// turn left by 64–1
+pub fn navigation_steps(value: u8) -> i8 {
+    (i16::from(value.min(127)) - 64) as i8
 }
 
 /// What a learned CC drives on a block
@@ -500,8 +576,20 @@ mod tests {
             act(cc(66, 0)),
             Some(MidiAction::Looper(LooperAction::HalfSpeed(false)))
         );
+        // Navigation: a relative knob and a button
+        assert_eq!(act(cc(57, 65)), Some(MidiAction::Navigate(1)));
+        assert_eq!(act(cc(57, 61)), Some(MidiAction::Navigate(-3)));
+        assert_eq!(act(cc(57, 0)), Some(MidiAction::Navigate(-64)));
+        assert_eq!(act(cc(57, 127)), Some(MidiAction::Navigate(63)));
+        assert_eq!(act(cc(57, 64)), None);
+        assert_eq!(act(cc(58, 127)), Some(MidiAction::NavigateButton(true)));
+        assert_eq!(act(cc(58, 0)), Some(MidiAction::NavigateButton(false)));
+        assert_eq!(global_name(57), "navigation");
+        assert_eq!(act(cc(70, 127)), Some(MidiAction::Metronome(true)));
+        assert_eq!(act(cc(70, 0)), Some(MidiAction::Metronome(false)));
+        assert_eq!(global_name(70), "the metronome");
         // Reserved global CCs do nothing; the others are for the blocks
-        assert_eq!(act(cc(70, 127)), None);
+        assert_eq!(act(cc(59, 127)), None);
         assert_eq!(
             act(cc(1, 90)),
             Some(MidiAction::Controller {
@@ -509,6 +597,21 @@ mod tests {
                 value: 90
             })
         );
+    }
+
+    #[test]
+    fn footswitch_release_is_ignored_when_the_controller_sends_one() {
+        use SwitchMove::*;
+        // Helix-style: each message presses a latching switch
+        assert_eq!(switch_move(true, false, false), Press);
+        assert_eq!(switch_move(false, false, false), Press);
+        // Press and release: the release is ignored
+        assert_eq!(switch_move(true, false, true), Press);
+        assert_eq!(switch_move(false, false, true), Nothing);
+        // A momentary switch held down comes up on the low value either way
+        assert_eq!(switch_move(false, true, false), Release);
+        assert_eq!(switch_move(false, true, true), Release);
+        assert_eq!(switch_move(true, true, true), Press);
     }
 
     #[test]
@@ -525,6 +628,17 @@ mod tests {
         };
         assert!(action(pc(1), &ch2).is_some());
         assert!(action(pc(0), &ch2).is_none());
+    }
+
+    #[test]
+    fn expression_pedal_steps_skip_global_commands() {
+        assert_eq!(expression_step(None, 1), Some(1));
+        assert_eq!(expression_step(None, -1), None);
+        assert_eq!(expression_step(Some(1), -1), None);
+        assert_eq!(expression_step(Some(48), 1), Some(73));
+        assert_eq!(expression_step(Some(73), -1), Some(48));
+        assert_eq!(expression_step(Some(119), 1), Some(119));
+        assert_eq!(expression_step(Some(64), 1), Some(1), "not a choice");
     }
 
     #[test]
@@ -590,6 +704,7 @@ mod tests {
         // Presets, the global map and system messages stay with the host
         assert_eq!(for_plugins(&[0xc0, 3], &omni), None);
         assert_eq!(for_plugins(&[0xb0, 69, 1], &omni), None);
+        assert_eq!(for_plugins(&[0xb0, 57, 65], &omni), None);
         assert_eq!(for_plugins(&[0xf8], &omni), None);
         assert_eq!(for_plugins(&[0x90, 60], &omni), None);
         let ch2 = MidiSettings { channel: 2, ..omni };

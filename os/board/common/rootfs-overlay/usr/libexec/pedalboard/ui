@@ -27,8 +27,9 @@ while [ $n -lt 10 ] && pidof jackd >/dev/null &&
 	n=$((n + 1))
 done
 
-# ALSA sequencer, for MIDI: not loaded by anything else
-modprobe -q snd-seq
+# ALSA sequencer, for MIDI: loaded and opened to the audio group before
+# the app starts (udev does it only about a second later)
+/usr/libexec/pedalboard/alsa-seq
 
 # Power off / restart from the menu: the app writes the action there and
 # quits; it is carried out here, as root
@@ -48,6 +49,10 @@ alive=/run/pedalboard/app/alive
 install -d -o pedalboard -g pedalboard -m 755 /run/pedalboard/app
 rm -f /run/pedalboard/app/alive
 app=$(/usr/sbin/pedalboard-update app-start)
+# Nothing on trial: the app may drop the store copies of the plugins it
+# ships (an app rolled back to might not ship them)
+settled=
+/usr/sbin/pedalboard-update settled && settled=1
 (sleep 25 && rm -f /run/pedalboard/app/alive && sleep 5 &&
 	exec /usr/sbin/pedalboard-update app-check "$alive") &
 keeper=$!
@@ -66,6 +71,7 @@ keeper=$!
 		PEDALBOARD_EXIT_ON_AUDIO_CHANGE=1 \
 		PEDALBOARD_POWER_REQUEST="$power/request" \
 		PEDALBOARD_ALIVE_FILE="$alive" \
+		${settled:+PEDALBOARD_UPDATE_SETTLED=1} \
 		PEDALBOARD_UPDATE_DIR=/run/pedalboard/update \
 		PEDALBOARD_SETTINGS_DIR=/run/pedalboard/settings \
 		PEDALBOARD_DRIVES_DIR=/run/pedalboard/drives \

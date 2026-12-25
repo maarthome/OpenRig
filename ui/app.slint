@@ -1,7 +1,7 @@
 import { Theme } from "theme.slint";
 import {
     View, PositionedNode, Connector, ParameterInfo, PluginItem, PresetInfo, SceneInfo, SceneSlotInfo, MenuItem, LooperState, SavedLoopInfo, ResourceStatus,
-    BlockFace, T3kTone, T3kModel, ModelChoice, DropSlotView, ColorChoice, WifiNetwork, Levels, LiveTile, RoutingOutput, RoutingBlock, CatalogItem, CatalogFamily, EqView, PlotHandle, Spectrum, DynView, DynLive, ScopeView, ScopeLive, StepView, StepLive, StepBox, EchoTap, FileSlot, SystemSetting, NetMidiDevice
+    BlockFace, T3kTone, T3kModel, ModelChoice, DropSlotView, ColorChoice, WifiNetwork, Levels, LiveTile, RoutingOutput, RoutingBlock, CatalogItem, CatalogFamily, EqView, PlotHandle, Spectrum, DynView, DynLive, ScopeView, ScopeLive, StepView, StepLive, StepBox, EchoTap, FileSlot, BlockSetting, SystemSetting, NetMidiDevice
 } from "types.slint";
 // Pages
 import { PluginRack } from "pages/rack.slint";
@@ -30,6 +30,8 @@ import { TopBar } from "components/top_bar.slint";
 import { ContextMenuOverlay } from "components/context_menu.slint";
 import { Button, Icon } from "components/controls.slint";
 import { ResourcePanel } from "components/resource_panel.slint";
+import { MetronomePanel } from "components/metronome.slint";
+import { Tempo } from "components/beat.slint";
 import { PowerDialog } from "components/power_dialog.slint";
 import { UpdateDialog } from "components/update_dialog.slint";
 import { NetMidiPrompt } from "components/netmidi_prompt.slint";
@@ -37,7 +39,7 @@ import { PlotEvents } from "components/plot.slint";
 
 // Re-export the data types used by the Rust side
 export { Backup, BackupFile, BackupPart, ChoiceSearch, Drives, Encoder, Features, ParamFormat, RemoteControl, PlotEvents, OutputMaster, Rigs, RigFileInfo, RigItem, RigsOnline, OnlineRig, OnlineDep, TextEdit, TextEditing, Theme }
-export { View, PositionedNode, Connector, ParameterInfo, PluginItem, PresetInfo, SceneInfo, SceneSlotInfo, MenuItem, LooperState, SavedLoopInfo, ResourceStatus, T3kTone, T3kModel, ModelChoice, DropSlotView, ColorChoice, CatalogItem, CatalogFamily, EqView, PlotHandle, Spectrum, DynView, DynLive, ScopeView, ScopeLive, StepView, StepLive, StepBox, EchoTap, FileSlot, SystemSetting }
+export { View, PositionedNode, Connector, ParameterInfo, PluginItem, PresetInfo, SceneInfo, SceneSlotInfo, MenuItem, LooperState, SavedLoopInfo, ResourceStatus, T3kTone, T3kModel, ModelChoice, DropSlotView, ColorChoice, CatalogItem, CatalogFamily, EqView, PlotHandle, Spectrum, DynView, DynLive, ScopeView, ScopeLive, StepView, StepLive, StepBox, EchoTap, FileSlot, BlockSetting, SystemSetting }
 
 // A control the encoder stops on: its name, its row in a list
 struct EncoderStop {
@@ -55,6 +57,12 @@ export component App inherits Window {
     preferred-height: 480px;
     min-width: 800px;
     min-height: 480px;
+    changed width => {
+        root.window-resized();
+    }
+    changed height => {
+        root.window-resized();
+    }
 
     // ---------------------------------------------------------------- state
     // The page shown (View in types.slint, shared with Rust)
@@ -83,6 +91,9 @@ export component App inherits Window {
     private property <float> adjust-from: 0;
     // Page switcher, opened by a long press on a main page
     private property <bool> pages-open: false;
+    // The Presets page opens with its dialog to save a new preset (Save
+    // with no current preset)
+    private property <bool> presets-save-dialog: false;
     private property <int> pages-index: 0;
     private property <[View]> page-views: [View.rack, View.presets, View.live, View.tuner, View.looper, View.settings];
     // The encoder's focus is only highlighted while the encoder is in use
@@ -104,7 +115,7 @@ export component App inherits Window {
     // Focus on the presets, Live, looper and tuner pages
     private property <int> page-focus: 0;
     private property <int> page-slots: root.current-view == View.presets ? root.presets.length
-        : root.current-view == View.live ? root.live-tiles.length + 3
+        : root.current-view == View.live ? root.live-tiles.length + (root.live-mode == "scenes" ? 4 : 3)
         : root.current-view == View.looper ? 18
         : root.current-view == View.tuner ? 2
         : root.current-view == View.settings ? root.hardware-start + 1
@@ -122,20 +133,29 @@ export component App inherits Window {
         + (root.wifi-open-shown ? 2 : 0);
     private property <int> display-start: root.system-start
         + (root.system-available ? root.system-settings.length + (root.system-changed ? 2 : 0) : 0);
-    private property <int> midi-start: root.display-start + 1;
-    private property <int> netmidi-start: root.midi-start + (root.midi-available ? 2 : 0);
+    private property <int> scenes-start: root.display-start + 1;
+    private property <int> midi-start: root.scenes-start + 2;
+    private property <int> netmidi-start: root.midi-start + (root.midi-available ? 4 : 0);
     private property <int> netmidi-session-start: root.netmidi-start + 3;
     private property <int> netmidi-device-start: root.netmidi-session-start
         + (root.netmidi-enabled ? root.netmidi-session-stops.length : 0);
     private property <int> remote-start: root.netmidi-available ? root.netmidi-device-start + root.netmidi-devices.length
         : root.netmidi-start;
     private property <int> remote-lead: RemoteControl.headless ? 0 : 1;
-    private property <int> t3k-start: root.remote-start + (!RemoteControl.available ? 0
+    private property <int> orc-start: root.remote-start + (!RemoteControl.available ? 0
         : root.remote-lead + (RemoteControl.enabled ? (RemoteControl.hotspot != "" ? 3 : 0) + 2 : 0));
-    private property <int> dsp-start: root.t3k-start + (!root.t3k-available ? 0
+    // The openrig.eu card: Link or Cancel; once linked, the TONE3000 toggle and
+    // Unlink (Cancel + Unlink to confirm)
+    private property <bool> orc-t3k-shown: root.t3k-status == "connected" || RigsOnline.t3k-shown;
+    private property <int> t3k-start: root.orc-start + (!RigsOnline.available ? 0
+        : RigsOnline.link-status != "linked" ? 1
+        : (root.orc-t3k-shown ? 1 : 0) + (RigsOnline.confirm-unlink ? 2 : 1));
+    private property <int> interface-start: root.t3k-start + (!root.t3k-available ? 0
         : root.t3k-status == "signed-out" || root.t3k-status == "starting" ? 2
         : root.t3k-status == "waiting" ? 1
         : root.t3k-status == "connected" ? (root.t3k-confirm-disconnect ? 2 : 1) : 0);
+    // The interface input level, and Clear once it is set
+    private property <int> dsp-start: root.interface-start + (root.interface-input-set ? 2 : 1);
     private property <int> hardware-start: root.dsp-start + (root.dsp-max-cores > 1 ? 1 : 0);
     // The control the encoder is on
     private property <EncoderStop> settings-stop: root.settings-stop-at(root.page-focus);
@@ -150,6 +170,23 @@ export component App inherits Window {
     private property <bool> t3k-editing-key: false;
     private property <string> t3k-key-draft: "";
     private property <bool> t3k-confirm-disconnect: false;
+    // Where the encoder lands on the next view change (-1: the first stop)
+    private property <int> focus-after-view: -1;
+    // Settings opened on the openrig.eu card: the stops above it fill in
+    // (Wi-Fi networks, MIDI devices…) and move it; follow it for a moment
+    private property <bool> follow-orc: false;
+    changed orc-start => {
+        if (root.follow-orc && root.current-view == View.settings) {
+            root.page-focus = root.orc-start;
+        }
+    }
+    follow-orc-timer := Timer {
+        interval: 3s;
+        running: root.follow-orc;
+        triggered => {
+            root.follow-orc = false;
+        }
+    }
     // A keyboard of the Settings is open: its text field has the focus
     private property <bool> settings-typing: root.wifi-password-ssid != "" || root.netmidi-renaming
         || root.t3k-editing-key || RemoteControl.editing;
@@ -158,7 +195,8 @@ export component App inherits Window {
     // are left to the touch: changed with the encoder, they would cut it
     // off
     private property <int> hw-tap-start: 1 + (Features.gpio ? root.hardware-footswitch-pins.length : 0);
-    private property <int> hw-i2c-start: root.hw-tap-start + (root.footswitch-count >= 2 ? 1 : 0);
+    private property <int> hw-rows-start: root.hw-tap-start + (root.footswitch-count >= 2 ? 1 : 0);
+    private property <int> hw-i2c-start: root.hw-rows-start + 1;
     private property <EncoderStop> hardware-stop: root.hardware-stop-at(root.page-focus);
     private property <int> browser-selected-index: 0;
     // Add effect page: its search and family, the on-screen keyboard open
@@ -169,6 +207,10 @@ export component App inherits Window {
     // Split chain insertion mode: 0 = main, 1 = top branch, 2 = bottom branch
     private property <int> split-insertion-mode: 0;
     private property <int> target-split-index: -1;   // split instance-id
+    // Main chain: the new block goes after this node (instance-id; -1: at
+    // the end), shown on the Add effect page
+    private property <int> insert-after: -1;
+    private property <string> insert-label: "";
 
     // Tuner
     in-out property <float> tuner-frequency: 0;
@@ -219,11 +261,17 @@ export component App inherits Window {
     // of browser-total
     in property <[PluginItem]> browser-plugins: [];
     in property <int> browser-total: 0;
+    callback browser-toggle-favorite(string);         // star or unstar an effect (uri)
     in-out property <[PositionedNode]> positioned-nodes: [];
     in-out property <[Connector]> connectors: [];
     in-out property <[DropSlotView]> drop-slots: [];
     // Block colours: the palette, and the colour of the selected block
     in-out property <[ColorChoice]> block-colors: [];
+    in-out property <bool> selected-trails-available: false;  // the block holds a tail (delay, reverb)
+    in-out property <bool> selected-trails: false;            // bypassed, its tail rings out
+    in-out property <bool> selected-pedal-available: false;   // a control is a pedal (a wah's)
+    in-out property <string> selected-pedal-midi: "";         // its controller ("CC 1"), "" for none
+    in-out property <bool> selected-pedal-auto: false;        // on when the pedal moves, off heel down
     in-out property <string> selected-color: "";
     in-out property <color> selected-color-value;
     in-out property <color> selected-auto-color;   // colour of its family
@@ -265,11 +313,13 @@ export component App inherits Window {
     in-out property <image> selected-file-image;       // its picture, saved with it
     in-out property <[ModelChoice]> selected-presets: [];
     in-out property <[FileSlot]> selected-file-slots: [];  // files of an LV2 plugin
-    in-out property <[ModelChoice]> selected-factory-presets: [];  // presets of its bundle
+    // Settings it can load: saved ones, then its bundle's presets
+    in-out property <[BlockSetting]> selected-settings: [];
+    in-out property <string> selected-settings-summary: "";
     in-out property <string> selected-preset-name: "";
-    // The knob strip's list fields: factory presets, and the model's
+    // The knob strip's list fields: block settings, and the model's
     // ("Choose another…", then the loaded tone's presets)
-    in-out property <[string]> selected-strip-factory: [];
+    in-out property <[string]> selected-strip-settings: [];
     in-out property <[string]> selected-strip-models: [];
     in-out property <int> selected-strip-model-current: -1;
     // The block editor opens on its model picker
@@ -296,6 +346,13 @@ export component App inherits Window {
     in-out property <[MenuItem]> stomp-choices: [];
     in-out property <int> footswitch-count: 4;  // physical switches
     in-out property <bool> tap-switch: true;    // the last one taps the tempo
+    in-out property <bool> bottom-row-first: false;  // Live page: switches 1-4 on the bottom row
+    // Unsaved edits: saving would change the current preset; the scene
+    // played differs from the one it saved
+    in-out property <bool> preset-modified: false;
+    in-out property <bool> scene-edited: false;
+    in-out property <bool> scene-edits-discard: false;  // leaving a scene drops its edits
+    in-out property <bool> spillover: true;             // a preset change lets the last one ring out
     in-out property <int> footswitch-down-mask: 0;  // bit n: switch n held
     // Settings → Hardware: GPIOs of the switches and encoder (-1: no button)
     in-out property <[int]> hardware-footswitch-pins: [];
@@ -317,6 +374,9 @@ export component App inherits Window {
     in property <string> midi-devices: "";       // devices listened to
     in property <int> midi-channel: 0;           // 0 = omni, 1–16
     in property <bool> midi-clock: true;         // follow an incoming clock
+    in property <bool> midi-switch-release: false; // the controller sends CC49–56 at 0 on release
+    in property <int> midi-expression: -1;       // CC of the expression pedal, -1 = none
+    in property <bool> midi-expression-learning: false; // Settings: waiting for the pedal to move
     in property <bool> midi-activity: false;     // LED: a message just came in
     in property <bool> tempo-clock: false;       // the tempo comes from a MIDI clock
     in-out property <bool> midi-learning: false; // block editor: learning a controller
@@ -346,9 +406,20 @@ export component App inherits Window {
         temperature: -1, latency-ms: -1, effects-latency-ms: 0,
     };
     private property <bool> show-resources: false;
+    // Metronome (top bar key, panel; see metronome_ui.rs)
+    in-out property <bool> metronome-on: false;
+    in-out property <int> metronome-beat: 0;          // beat of the bar, from 1; 0 silent
+    in-out property <int> metronome-clicks: 0;        // changes on every click
+    in-out property <int> metronome-beats-per-bar: 4;
+    in-out property <float> metronome-level: 0.5;
+    private property <bool> show-metronome: false;
+    // Encoder focus in the panel: 0 on / off, 1 tempo, 2 tap, 3 bar, 4 level
+    private property <int> metronome-focus: 0;
+    callback metronome-toggled(bool);
+    callback metronome-settings-changed(int, float);
     // A dialog over the page (the page switcher aside): the encoder's turns
     // and presses do not reach the page under it, a long press closes it
-    private property <bool> dialog-open: root.show-context-menu || root.show-resources || root.power-dialog
+    private property <bool> dialog-open: root.show-context-menu || root.show-resources || root.show-metronome || root.power-dialog
         || root.update-dialog || root.netmidi-prompt-address != "";
 
     // Wi-Fi (Settings)
@@ -441,7 +512,7 @@ export component App inherits Window {
     callback status-action-clicked();
 
     // ------------------------------------------------------------ callbacks
-    callback add-plugin-to-chain(string);
+    callback add-plugin-to-chain(int, string);      // after instance-id (-1: at the end), plugin uri
     callback browser-filter();                        // browser-query or browser-category changed
     callback catalog-search(string);
     callback catalog-pick-family(string);
@@ -454,6 +525,8 @@ export component App inherits Window {
     callback drag-started(int);                      // instance-id
     callback node-dropped(int, float, float);        // instance-id, layout x, y
     callback set-color(int, string);                 // instance-id, colour name ("" = default)
+    callback set-auto-engage(int, bool);             // instance-id, on when its pedal moves
+    callback set-trails(int, bool);                  // instance-id, tail rings out once bypassed
     callback select-node(int);                       // instance-id
     callback set-parameter(int, int, float);         // instance-id, param index, value
     callback arrange-parameter(int, int, int);       // instance-id, param index, places
@@ -464,9 +537,12 @@ export component App inherits Window {
     callback set-model(int, string);                 // instance-id, file ("" = none)
     callback refresh-slot-files(string);             // files a FileSlot can load, into available-packs
     callback set-param-file(int, string, string);    // instance-id, parameter, file ("" = none)
-    callback apply-factory-preset(int, int);         // instance-id, position of the preset
+    callback apply-block-setting(int, int);          // instance-id, position in selected-settings
+    callback save-block-setting(int, string);        // instance-id, name
+    callback rename-block-setting(int, string, string); // instance-id, name, new name
+    callback delete-block-setting(int, string);      // instance-id, name
 
-    callback add-split(string);                      // "ab", "mix" or "lr"
+    callback add-split(string, int);                 // "ab", "mix" or "lr"; after instance-id (-1: at the end)
     callback add-plugin-to-split(int, bool, string); // split instance-id, top lane, plugin uri
     callback toggle-split-ab(int);                   // split instance-id
     callback set-split-mix-ratio(int, float);        // split instance-id, ratio
@@ -492,9 +568,13 @@ export component App inherits Window {
     callback tap-tempo();
     callback set-tempo(float);
     callback rename-scene(int, string);
+    callback move-scene(int, int);
+    callback copy-scene(int, int);
+    callback clear-scene(int);
     callback assign-stomp(int, string);
     callback stomp-momentary(int, bool);
     callback tap-switch-changed(bool);
+    callback bottom-row-first-changed(bool);
     // what: "footswitches" | "footswitch" (index) | "encoder-a" | "encoder-b"
     // | "encoder-button" | "encoder-steps"; delta: +1 / -1
     callback hardware-step(string, int, int);
@@ -509,7 +589,12 @@ export component App inherits Window {
     callback hardware-set-encoder-button(bool);
     callback midi-channel-changed(int);
     callback midi-clock-changed(bool);
+    callback midi-switch-release-changed(bool);
+    callback midi-expression-step(int);
+    callback midi-expression-learn(bool);
     callback light-theme-changed(bool);
+    callback scene-edits-changed(bool);         // true: Discard
+    callback spillover-changed(bool);
     // Network MIDI (Settings → MIDI; on the pedalboard OS)
     in property <bool> netmidi-available: false;
     in property <bool> netmidi-enabled: false;
@@ -534,6 +619,13 @@ export component App inherits Window {
     callback netmidi-block(string, string);
     callback netmidi-forget(string, string);
     callback netmidi-later();
+    in property <bool> interface-input-set: false;
+    in property <float> interface-input-dbu: 12;
+    in property <string> interface-input-label: "Not set";
+    in property <float> interface-input-min: -20;
+    in property <float> interface-input-max: 30;
+    callback interface-input-step(int);
+    callback interface-input-clear();
     in-out property <int> dsp-cores: 0;
     in property <int> dsp-max-cores: 1;
     callback dsp-cores-changed(int);
@@ -547,6 +639,7 @@ export component App inherits Window {
     callback system-pick(string, int);              // key, index in its choices
     callback system-apply();
     callback system-revert();
+    callback window-resized();                  // or zoomed
     callback midi-learn-toggled(bool);
     callback midi-learn-touch(int);             // target touched while learning
     callback midi-learn-clear(int);             // forget the controller of a target
@@ -605,7 +698,7 @@ export component App inherits Window {
     // Items of ⋮ (Rust: menu_ui): tone3000, update, power, update pending
     pure callback main-menu(bool, bool, bool, bool) -> [MenuItem];
     in-out property <bool> power-dialog: false;
-    private property <string> power-action: "";       // set once chosen
+    in-out property <string> power-action: "";        // set once chosen (or by the power button)
 
     // -------------------------------------------------------------- helpers
 
@@ -613,6 +706,17 @@ export component App inherits Window {
     private property <bool> add-focused: false;
     changed selected-plugin => {
         root.add-focused = false;
+    }
+    // A preset loaded while the Add effect page is open (MIDI, a footswitch,
+    // the remote) clears the selection: the place picked belonged to the
+    // chain left, so the new block goes at the end of the new one
+    changed selected-instance-id => {
+        if (root.current-view == View.browser && root.selected-instance-id < 0) {
+            root.split-insertion-mode = 0;
+            root.target-split-index = -1;
+            root.insert-after = -1;
+            root.insert-label = "End of the main chain";
+        }
     }
 
     // Select a node of the rack (its parameters are loaded for the quick controls)
@@ -632,17 +736,23 @@ export component App inherits Window {
         root.selected-file = "";
         root.selected-presets = [];
         root.selected-file-slots = [];
-        root.selected-factory-presets = [];
-        root.selected-strip-factory = [];
+        root.selected-settings = [];
+        root.selected-strip-settings = [];
         root.selected-strip-models = [];
         root.select-node(root.positioned-nodes[idx].instance-id);
     }
 
-    // The strip's list fields, by touch or encoder: a factory preset, and
+    // The strip's list fields, by touch or encoder: a block setting, and
     // the model (row 0 opens the editor's model picker, the others load a
     // preset of the loaded tone)
-    public function strip-factory-picked(preset: int) {
-        root.apply-factory-preset(root.selected-instance-id, preset);
+    // Settings, the encoder on the openrig.eu card (from the Rigs page's account button)
+    public function open-openrig-account() {
+        root.focus-after-view = root.orc-start;
+        root.follow-orc = true;
+        root.current-view = View.settings;
+    }
+    public function strip-setting-picked(preset: int) {
+        root.apply-block-setting(root.selected-instance-id, preset);
     }
     public function strip-model-picked(row: int) {
         if (row == 0) {
@@ -671,9 +781,24 @@ export component App inherits Window {
         }
     }
 
+    // The block selected in the rack (instance-id), -1 when none is
+    pure function selected-block() -> int {
+        root.selected-plugin >= 0 && root.selected-plugin < root.positioned-nodes.length
+            && root.positioned-nodes[root.selected-plugin].instance-id == root.selected-instance-id
+            ? root.selected-instance-id : -1
+    }
+
+    // The Add effect page; on the main chain, the effect goes after the
+    // selected block (at the end with none, or from the encoder's add
+    // button past the last block)
     function open-browser(mode: int, split-id: int) {
         root.split-insertion-mode = mode;
         root.target-split-index = split-id;
+        root.insert-after = mode == 0 && !root.add-focused ? root.selected-block() : -1;
+        root.insert-label = mode == 1 ? "Top branch of the split"
+            : mode == 2 ? "Bottom branch of the split"
+            : root.insert-after < 0 ? "End of the main chain"
+            : "After " + root.positioned-nodes[root.selected-plugin].name;
         root.browser-selected-index = 0;
         root.browser-query = "";
         root.browser-category = "All";
@@ -705,10 +830,11 @@ export component App inherits Window {
         if (root.split-insertion-mode != 0) {
             root.add-plugin-to-split(root.target-split-index, root.split-insertion-mode == 1, uri);
         } else {
-            root.add-plugin-to-chain(uri);
+            root.add-plugin-to-chain(root.insert-after, uri);
         }
         root.split-insertion-mode = 0;
         root.target-split-index = -1;
+        root.insert-after = -1;
         root.current-view = View.rack;
     }
 
@@ -763,7 +889,7 @@ export component App inherits Window {
 
     function set-page-value(v: float) {
         if (root.current-view == View.live || (root.current-view == View.looper && root.page-focus == 9)) {
-            root.set-tempo(max(40, min(240, v)));
+            root.set-tempo(Tempo.clamp(v));
         } else if (root.current-view == View.looper && root.page-focus == 11) {
             root.set-looper-settings(v, root.looper-count-in, root.looper-quantize, root.looper-click, root.looper-click-level, root.looper-length-bars);
         } else if (root.current-view == View.looper && root.page-focus == 12) {
@@ -794,6 +920,10 @@ export component App inherits Window {
             root.tap-tempo();
         } else if (root.current-view == View.live && i == root.live-tiles.length + 2) {
             root.live-mode-changed(root.live-mode == "scenes" ? "stomp" : root.live-mode == "stomp" ? "setlist" : "scenes");
+        } else if (root.current-view == View.live && i == root.live-tiles.length + 3) {
+            if (root.current-preset-id != "" && root.preset-modified) {
+                root.update-preset();
+            }
         } else if (root.current-view == View.looper && i < 9) {
             if (i == 0) {
                 root.looper-record();
@@ -861,11 +991,15 @@ export component App inherits Window {
             let n = root.system-settings.length;
             return { what: r < n ? "system" : r == n ? "system-cancel" : "system-apply", index: r };
         }
-        if (i < root.midi-start) {
+        if (i < root.scenes-start) {
             return { what: "display-light", index: 0 };
         }
+        if (i < root.midi-start) {
+            return { what: i == root.scenes-start ? "scene-edits" : "spillover", index: 0 };
+        }
         if (i < root.netmidi-start) {
-            return { what: i == root.midi-start ? "midi-channel" : "midi-clock", index: 0 };
+            let r = i - root.midi-start;
+            return { what: r == 0 ? "midi-channel" : r == 1 ? "midi-expression" : r == 2 ? "midi-clock" : "midi-switch-release", index: 0 };
         }
         if (i < root.remote-start) {
             let r = i - root.netmidi-start;
@@ -885,7 +1019,7 @@ export component App inherits Window {
             }
             return { what: "netmidi-remove", index: i - root.netmidi-device-start };
         }
-        if (i < root.t3k-start) {
+        if (i < root.orc-start) {
             let r = i - root.remote-start - root.remote-lead;
             let hotspot = RemoteControl.hotspot != "" ? 3 : 0;
             if (r < 0) {
@@ -896,7 +1030,18 @@ export component App inherits Window {
             }
             return { what: r == hotspot ? "remote-password" : "remote-sign-out", index: 0 };
         }
-        if (i < root.dsp-start) {
+        if (i < root.t3k-start) {
+            if (RigsOnline.link-status != "linked") {
+                return { what: RigsOnline.link-status == "waiting" ? "orc-cancel" : "orc-link", index: 0 };
+            }
+            let t = i - root.orc-start - (root.orc-t3k-shown ? 1 : 0);
+            return {
+                what: t < 0 ? "orc-t3k"
+                    : RigsOnline.confirm-unlink && t == 0 ? "orc-keep" : "orc-unlink",
+                index: 0
+            };
+        }
+        if (i < root.interface-start) {
             let r = i - root.t3k-start;
             return {
                 what: root.t3k-status == "waiting" ? "t3k-cancel"
@@ -904,6 +1049,9 @@ export component App inherits Window {
                     : r == 0 ? "t3k-edit" : "t3k-connect",
                 index: 0
             };
+        }
+        if (i < root.dsp-start) {
+            return { what: i == root.interface-start ? "interface-input" : "interface-input-clear", index: 0 };
         }
         if (i < root.hardware-start) {
             return { what: "dsp-cores", index: 0 };
@@ -985,6 +1133,8 @@ export component App inherits Window {
             root.light-theme-changed(Theme.light);
         } else if (s.what == "midi-clock") {
             root.midi-clock-changed(!root.midi-clock);
+        } else if (s.what == "midi-switch-release") {
+            root.midi-switch-release-changed(!root.midi-switch-release);
         } else if (s.what == "netmidi-toggle") {
             root.netmidi-set-enabled(!root.netmidi-enabled);
         } else if (s.what == "netmidi-name") {
@@ -1037,11 +1187,38 @@ export component App inherits Window {
                 // On Cancel, the confirmation one stop further
                 root.t3k-confirm-disconnect = true;
             }
+        } else if (s.what == "orc-link") {
+            if (RigsOnline.link-status == "signed-out") {
+                RigsOnline.link-error = "";
+                RigsOnline.link();
+            }
+        } else if (s.what == "orc-cancel") {
+            RigsOnline.cancel-link();
+        } else if (s.what == "orc-t3k") {
+            if (!RigsOnline.t3k-busy && (root.t3k-status == "connected" || RigsOnline.t3k-shown)) {
+                RigsOnline.show-t3k(!RigsOnline.t3k-shown);
+            }
+        } else if (s.what == "orc-keep") {
+            RigsOnline.confirm-unlink = false;
+        } else if (s.what == "orc-unlink") {
+            if (RigsOnline.confirm-unlink) {
+                RigsOnline.confirm-unlink = false;
+                root.page-focus = root.orc-start;
+                RigsOnline.unlink();
+            } else {
+                // On Cancel, the confirmation one stop further
+                RigsOnline.confirm-unlink = true;
+            }
         } else if (s.what == "hardware") {
             root.current-view = View.hardware;
+        } else if (s.what == "interface-input-clear") {
+            // Clear goes away with the level: back on the stepper
+            root.page-focus = root.interface-start;
+            root.interface-input-clear();
         } else if (s.what != "") {
-            // Steppers and segments: sample rate, MIDI channel, new
-            // network MIDI devices, DSP cores
+            // Steppers and segments: sample rate, MIDI channel and
+            // expression pedal, new
+            // network MIDI devices, interface input level, DSP cores
             root.adjusting = true;
         }
     }
@@ -1053,6 +1230,8 @@ export component App inherits Window {
             if (!root.system-busy) {
                 root.system-step(root.system-settings[s.index].key, d);
             }
+        } else if (s.what == "midi-expression") {
+            root.midi-expression-step(d);
         } else if (s.what == "midi-channel") {
             let channel = max(0, min(16, root.midi-channel + d));
             if (channel != root.midi-channel) {
@@ -1062,6 +1241,16 @@ export component App inherits Window {
             if (root.netmidi-allow-all != (d > 0)) {
                 root.netmidi-set-allow-all(d > 0);
             }
+        } else if (s.what == "scene-edits") {
+            if (root.scene-edits-discard != (d > 0)) {
+                root.scene-edits-changed(d > 0);
+            }
+        } else if (s.what == "spillover") {
+            if (root.spillover != (d < 0)) {
+                root.spillover-changed(d < 0);
+            }
+        } else if (s.what == "interface-input") {
+            root.interface-input-step(d);
         } else if (s.what == "dsp-cores") {
             let cores = max(0, min(root.dsp-max-cores, root.dsp-cores + d));
             if (cores != root.dsp-cores) {
@@ -1080,8 +1269,11 @@ export component App inherits Window {
         if (i < root.hw-tap-start) {
             return { what: "footswitch", index: i - 1 };
         }
-        if (i < root.hw-i2c-start) {
+        if (i < root.hw-rows-start) {
             return { what: "tap", index: 0 };
+        }
+        if (i < root.hw-i2c-start) {
+            return { what: "rows", index: 0 };
         }
         let r = i - root.hw-i2c-start;
         // A board of pots has no steps per detent
@@ -1096,6 +1288,8 @@ export component App inherits Window {
             root.adjusting = false;
         } else if (s.what == "tap") {
             root.tap-switch-changed(!root.tap-switch);
+        } else if (s.what == "rows") {
+            root.bottom-row-first-changed(!root.bottom-row-first);
         } else if (s.what == "i2c") {
             root.hardware-set-i2c(!root.hardware-i2c);
         } else if (s.what == "i2c-reverse") {
@@ -1127,7 +1321,37 @@ export component App inherits Window {
 
     function open-page(index: int) {
         root.pages-open = false;
-        root.current-view = root.page-views[index];
+        // After the pages: the metronome panel, over the page
+        if (index == root.page-views.length + 1) {
+            root.save-current();
+        } else if (index == root.page-views.length) {
+            root.open-metronome();
+        } else {
+            root.current-view = root.page-views[index];
+        }
+    }
+
+    // Save from the Rack, the block editor or the page switcher: the edits
+    // into the current preset, as Save on the Presets page; with no preset
+    // yet, the Presets page's dialog to name a new one
+    function save-current() {
+        if (root.current-preset-id == "") {
+            root.current-view = View.presets;
+            root.presets-save-dialog = true;
+        } else if (root.preset-modified) {
+            root.update-preset();
+        }
+    }
+
+    function open-metronome() {
+        root.metronome-focus = 0;
+        root.adjusting = false;
+        root.show-metronome = true;
+    }
+
+    function close-metronome() {
+        root.adjusting = false;
+        root.show-metronome = false;
     }
 
     changed arranging => {
@@ -1142,7 +1366,8 @@ export component App inherits Window {
         root.adjusting = false;
         root.add-focused = false;
         root.arranging = false;
-        root.page-focus = 0;
+        root.page-focus = max(0, root.focus-after-view);
+        root.focus-after-view = -1;
         root.system-picker = -1;
         // What Settings had open goes with it
         root.wifi-open-ssid = "";
@@ -1151,9 +1376,13 @@ export component App inherits Window {
         root.netmidi-renaming = false;
         root.t3k-editing-key = false;
         root.t3k-confirm-disconnect = false;
+        RigsOnline.confirm-unlink = false;
         // Learning only makes sense in the block editor
         if (root.current-view != View.editor && root.midi-learning) {
             root.midi-learn-toggled(false);
+        }
+        if (root.midi-expression-learning) {
+            root.midi-expression-learn(false);
         }
     }
 
@@ -1163,8 +1392,11 @@ export component App inherits Window {
         root.browser-filter();
     }
     changed browser-category => {
-        root.browser-selected-index = 0;
+        // From the Favorites chip with the encoder: on to the first row, or
+        // still on the chip when there is none
+        let on-chip = root.browser-selected-index == -1;
         root.browser-filter();
+        root.browser-selected-index = on-chip && root.browser-plugins.length == 0 ? -1 : 0;
     }
     // Its on-screen keyboard closed and took the focus with it
     changed browser-typing => {
@@ -1194,7 +1426,7 @@ export component App inherits Window {
             current-view-name: root.current-view == View.editor ? root.selected-plugin-name :
                 root.current-view == View.settings ? "Settings" :
                 root.current-view == View.tone3000 ? "TONE3000" :
-                root.current-view == View.routing ? "Routing" :
+                root.current-view == View.routing ? "Routing & EQ" :
                 root.current-view == View.hardware ? "Hardware" :
                 root.current-view == View.store ? (root.catalog-open >= 0 ? "Plugin" : "Store") : "Add effect";
             preset-name: root.current-preset-name;
@@ -1206,9 +1438,20 @@ export component App inherits Window {
             audio-running: root.audio-running;
             resources: root.resources;
             menu-badge: root.update-pending;
+            metronome-on: root.metronome-on;
+            metronome-beat: root.metronome-beat;
+            metronome-clicks: root.metronome-clicks;
+            show-save: root.current-view == View.rack || root.current-view == View.editor;
+            can-save: root.current-preset-id == "" || root.preset-modified;
 
+            save-clicked => {
+                root.save-current();
+            }
             resources-clicked => {
                 root.show-resources = true;
+            }
+            metronome-clicked => {
+                root.open-metronome();
             }
             back-clicked => {
                 if (root.current-view == View.store && root.catalog-open >= 0) {
@@ -1269,11 +1512,11 @@ export component App inherits Window {
                 file-title: root.selected-file-title;
                 file-label: root.selected-file-label;
                 preset-name: root.selected-preset-name;
-                factory-labels: root.selected-strip-factory;
+                setting-labels: root.selected-strip-settings;
                 model-labels: root.selected-strip-models;
                 model-current: root.selected-strip-model-current;
-                factory-preset-picked(preset) => {
-                    root.strip-factory-picked(preset);
+                setting-picked(preset) => {
+                    root.strip-setting-picked(preset);
                 }
                 model-picked(row) => {
                     root.strip-model-picked(row);
@@ -1414,9 +1657,31 @@ export component App inherits Window {
                 models-dir: root.models-dir;
                 file-slots: root.selected-file-slots;
                 model-picker-open <=> root.editor-model-picker;
-                factory-presets: root.selected-factory-presets;
-                factory-preset-chosen(preset) => {
-                    root.apply-factory-preset(root.selected-instance-id, preset);
+                settings: root.selected-settings;
+                settings-summary: root.selected-settings-summary;
+                setting-chosen(position) => {
+                    root.apply-block-setting(root.selected-instance-id, position);
+                }
+                setting-saved(name) => {
+                    root.save-block-setting(root.selected-instance-id, name);
+                }
+                setting-renamed(name, new-name) => {
+                    root.rename-block-setting(root.selected-instance-id, name, new-name);
+                }
+                setting-deleted(name) => {
+                    root.delete-block-setting(root.selected-instance-id, name);
+                }
+                trails-available: root.selected-trails-available;
+                trails: root.selected-trails;
+                trails-toggled(on) => {
+                    root.set-trails(root.selected-instance-id, on);
+                }
+                pedal-available: root.selected-pedal-available;
+                pedal-midi: root.selected-pedal-midi;
+                pedal-expression-set: root.midi-expression >= 0;
+                pedal-auto: root.selected-pedal-auto;
+                pedal-auto-toggled(on) => {
+                    root.set-auto-engage(root.selected-instance-id, on);
                 }
                 colors: root.block-colors;
                 color: root.selected-color;
@@ -1479,8 +1744,7 @@ export component App inherits Window {
                 typing <=> root.browser-typing;
                 selected-index: root.browser-selected-index;
                 demo-plugins: root.demo-plugins;
-                target-label: root.split-insertion-mode == 1 ? "Top branch of the split" :
-                    root.split-insertion-mode == 2 ? "Bottom branch of the split" : "End of the main chain";
+                target-label: root.insert-label;
 
                 plugin-selected(idx, uri) => {
                     root.add-plugin(uri);
@@ -1496,6 +1760,9 @@ export component App inherits Window {
                     root.catalog-open = -1;
                     root.current-view = View.store;
                     root.catalog-opened();
+                }
+                toggle-favorite(uri) => {
+                    root.browser-toggle-favorite(uri);
                 }
             }
 
@@ -1553,6 +1820,8 @@ export component App inherits Window {
                 presets: root.presets;
                 current-preset-name: root.current-preset-name;
                 current-preset-id: root.current-preset-id;
+                modified: root.preset-modified;
+                show-save-dialog <=> root.presets-save-dialog;
 
                 show-setlists(mode) => {
                     root.setlist-view-mode = mode;
@@ -1607,7 +1876,7 @@ export component App inherits Window {
                 default-name: root.looper-default-name;
 
                 tempo-changed(bpm) => {
-                    root.set-tempo(max(40, min(240, bpm)));
+                    root.set-tempo(Tempo.clamp(bpm));
                 }
                 tap => {
                     root.tap-tempo();
@@ -1764,11 +2033,17 @@ export component App inherits Window {
                 preset-name: root.current-preset-name;
                 scene-name: root.live-scene-name;
                 scene-index: root.live-scene-index;
+                scene-edited: root.scene-edited;
+                can-save: root.current-preset-id != "" && root.preset-modified;
+                save => {
+                    root.update-preset();
+                }
                 setlist-name: root.current-scene-name == "No setlist" ? "" : root.current-scene-name;
                 tempo: root.tempo;
                 tempo-clock: root.tempo-clock;
                 tap-switch-label: root.tap-switch-label;
                 stomp-choices: root.stomp-choices;
+                bottom-row-first: root.bottom-row-first;
 
                 mode-changed(mode) => {
                     root.live-mode-changed(mode);
@@ -1787,6 +2062,15 @@ export component App inherits Window {
                 }
                 rename-scene(slot, name) => {
                     root.rename-scene(slot, name);
+                }
+                move-scene(from, to) => {
+                    root.move-scene(from, to);
+                }
+                copy-scene(from, to) => {
+                    root.copy-scene(from, to);
+                }
+                clear-scene(slot) => {
+                    root.clear-scene(slot);
                 }
                 assign-stomp(slot, id) => {
                     root.assign-stomp(slot, id);
@@ -1839,6 +2123,10 @@ export component App inherits Window {
                 tap-switch-changed(on) => {
                     root.tap-switch-changed(on);
                 }
+                bottom-row-first: root.bottom-row-first;
+                bottom-row-first-changed(on) => {
+                    root.bottom-row-first-changed(on);
+                }
                 footswitch-down-mask: root.footswitch-down-mask;
                 hardware-footswitch-pins: root.hardware-footswitch-pins;
                 hardware-encoder: root.hardware-encoder;
@@ -1878,15 +2166,35 @@ export component App inherits Window {
                 midi-devices: root.midi-devices;
                 midi-channel: root.midi-channel;
                 midi-clock: root.midi-clock;
+                midi-switch-release: root.midi-switch-release;
                 midi-activity: root.midi-activity;
                 midi-channel-changed(channel) => {
                     root.midi-channel-changed(channel);
                 }
+                midi-expression: root.midi-expression;
+                midi-expression-learning: root.midi-expression-learning;
+                midi-expression-step(steps) => {
+                    root.midi-expression-step(steps);
+                }
+                midi-expression-learn(on) => {
+                    root.midi-expression-learn(on);
+                }
                 midi-clock-changed(on) => {
                     root.midi-clock-changed(on);
                 }
+                midi-switch-release-changed(on) => {
+                    root.midi-switch-release-changed(on);
+                }
                 light-theme-changed(on) => {
                     root.light-theme-changed(on);
+                }
+                scene-edits-discard: root.scene-edits-discard;
+                scene-edits-changed(discard) => {
+                    root.scene-edits-changed(discard);
+                }
+                spillover: root.spillover;
+                spillover-changed(on) => {
+                    root.spillover-changed(on);
                 }
                 netmidi-available: root.netmidi-available;
                 netmidi-enabled: root.netmidi-enabled;
@@ -1915,6 +2223,17 @@ export component App inherits Window {
                 }
                 netmidi-forget(name, address) => {
                     root.netmidi-forget(name, address);
+                }
+                interface-input-set: root.interface-input-set;
+                interface-input-dbu: root.interface-input-dbu;
+                interface-input-label: root.interface-input-label;
+                interface-input-min: root.interface-input-min;
+                interface-input-max: root.interface-input-max;
+                interface-input-step(d) => {
+                    root.interface-input-step(d);
+                }
+                interface-input-clear => {
+                    root.interface-input-clear();
                 }
                 dsp-cores: root.dsp-cores;
                 dsp-max-cores: root.dsp-max-cores;
@@ -2061,11 +2380,11 @@ export component App inherits Window {
         menu-item-clicked(id) => {
             root.show-context-menu = false;
             if (id == "split-mix") {
-                root.add-split("mix");
+                root.add-split("mix", root.selected-block());
             } else if (id == "split-ab") {
-                root.add-split("ab");
+                root.add-split("ab", root.selected-block());
             } else if (id == "split-lr") {
-                root.add-split("lr");
+                root.add-split("lr", root.selected-block());
             } else if (id == "type-mix" || id == "type-ab" || id == "type-lr") {
                 root.set-split-type(root.target-split-index, id == "type-mix" ? "mix" : id == "type-ab" ? "ab" : "lr");
                 root.target-split-index = -1;
@@ -2098,7 +2417,7 @@ export component App inherits Window {
             }
         }
         Rectangle {
-            width: min(parent.width - 2 * Theme.space-lg, 6 * 112px + 7 * Theme.space-sm);
+            width: min(parent.width - 2 * Theme.space-lg, 8 * 112px + 9 * Theme.space-sm);
             height: 136px;
             border-radius: Theme.radius-lg;
             background: Theme.surface-raised;
@@ -2115,8 +2434,12 @@ export component App inherits Window {
                     { icon: "tuner", label: "Tuner" },
                     { icon: "looper", label: "Looper" },
                     { icon: "settings", label: "Settings" },
+                    { icon: "metronome", label: "Click" },
+                    { icon: "save", label: "Save" },
                 ]: Rectangle {
                     border-radius: Theme.radius-md;
+                    // Save: greyed when there is nothing to save
+                    opacity: i == root.page-views.length + 1 && root.current-preset-id != "" && !root.preset-modified ? 0.4 : 1.0;
                     background: i == root.pages-index ? Theme.accent.with-alpha(0.18) : transparent;
                     border-width: i == root.pages-index ? 2px : 0px;
                     border-color: Theme.accent;
@@ -2200,6 +2523,33 @@ export component App inherits Window {
         }
     }
 
+    metronome-panel := MetronomePanel {
+        show: root.show-metronome;
+        on: root.metronome-on;
+        beat: root.metronome-beat;
+        beats-per-bar: root.metronome-beats-per-bar;
+        level: root.metronome-level;
+        tempo: root.tempo;
+        tempo-clock: root.tempo-clock;
+        focused: Encoder.active ? root.metronome-focus : -1;
+        adjusting: root.adjusting;
+        close => {
+            root.close-metronome();
+        }
+        toggled(on) => {
+            root.metronome-toggled(on);
+        }
+        settings-changed(beats, level) => {
+            root.metronome-settings-changed(beats, level);
+        }
+        set-tempo(bpm) => {
+            root.set-tempo(bpm);
+        }
+        tap => {
+            root.tap-tempo();
+        }
+    }
+
     // Keyboard shortcuts simulating the rotary encoder
     keys := FocusScope {
         width: 0px;
@@ -2218,7 +2568,16 @@ export component App inherits Window {
                     || event.text == Key.UpArrow || event.text == Key.DownArrow) {
                 let d = event.text == Key.LeftArrow || event.text == Key.UpArrow ? -1 : 1;
                 if (root.pages-open) {
-                    root.pages-index = max(0, min(root.page-views.length - 1, root.pages-index + d));
+                    // The pages, then the metronome
+                    root.pages-index = max(0, min(root.page-views.length + 1, root.pages-index + d));
+                } else if (root.show-metronome) {
+                    if (!Encoder.active) {
+                        // Shows where the focus is
+                    } else if (root.adjusting) {
+                        metronome-panel.step(root.metronome-focus, d);
+                    } else {
+                        root.metronome-focus = max(0, min(4, root.metronome-focus + d));
+                    }
                 } else if (root.dialog-open) {
                     // Not behind it
                 } else if (root.focus-hidden) {
@@ -2265,7 +2624,8 @@ export component App inherits Window {
                     }
                     root.add-focused = next == n;
                 } else if (root.current-view == View.browser) {
-                    root.browser-selected-index = max(0, min(root.browser-plugins.length - 1, root.browser-selected-index + d));
+                    // The Favorites chip, then the list
+                    root.browser-selected-index = max(-1, min(root.browser-plugins.length - 1, root.browser-selected-index + d));
                 }
                 root.encoder-used();
                 return accept;
@@ -2274,6 +2634,16 @@ export component App inherits Window {
             if (event.text == Key.Return) {
                 if (root.pages-open) {
                     root.open-page(root.pages-index);
+                } else if (root.show-metronome) {
+                    if (!Encoder.active) {
+                        // Shows the focus before acting on it
+                    } else if (root.metronome-focus == 0) {
+                        root.metronome-toggled(!root.metronome-on);
+                    } else if (root.metronome-focus == 2) {
+                        root.tap-tempo();
+                    } else {
+                        root.adjusting = !root.adjusting;
+                    }
                 } else if (root.dialog-open) {
                     // Not behind it
                 } else if (root.focus-hidden) {
@@ -2324,7 +2694,10 @@ export component App inherits Window {
                 } else if (root.page-slots > 0) {
                     root.page-press();
                 } else if (root.current-view == View.browser) {
-                    if (root.browser-selected-index >= 0 && root.browser-selected-index < root.browser-plugins.length) {
+                    if (root.browser-selected-index == -1) {
+                        // The Favorites chip: the favorites, or all again
+                        root.browser-category = root.browser-category == "Favorites" ? "All" : "Favorites";
+                    } else if (root.browser-selected-index < root.browser-plugins.length) {
                         root.add-plugin(root.browser-plugins[root.browser-selected-index].uri);
                     }
                 }
@@ -2344,6 +2717,11 @@ export component App inherits Window {
             }
             if (event.text == "t") {
                 root.tap-tempo();
+                return accept;
+            }
+            // The metronome on / off
+            if (event.text == "m") {
+                root.metronome-toggled(!root.metronome-on);
                 return accept;
             }
             // External encoders 1-6 on the knob strip, from a computer
@@ -2367,6 +2745,12 @@ export component App inherits Window {
             if (event.text == Key.Escape) {
                 if (root.pages-open) {
                     root.pages-open = false;
+                } else if (root.show-metronome) {
+                    if (root.adjusting) {
+                        root.adjusting = false;
+                    } else {
+                        root.close-metronome();
+                    }
                 } else if (root.show-resources) {
                     root.show-resources = false;
                 } else if (root.show-context-menu) {
@@ -2404,6 +2788,10 @@ export component App inherits Window {
                         && (root.settings-stop.what == "t3k-keep" || root.settings-stop.what == "t3k-disconnect")) {
                     root.t3k-confirm-disconnect = false;
                     root.page-focus = root.t3k-start;
+                } else if (root.current-view == View.settings && RigsOnline.confirm-unlink
+                        && (root.settings-stop.what == "orc-keep" || root.settings-stop.what == "orc-unlink")) {
+                    RigsOnline.confirm-unlink = false;
+                    root.page-focus = root.orc-start;
                 } else if (root.adjusting) {
                     root.set-page-value(root.adjust-from);
                     root.adjusting = false;

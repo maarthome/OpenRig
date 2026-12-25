@@ -2,7 +2,7 @@
 
 <p align="center">
   <b>The open source guitar pedalboard you build yourself.</b><br>
-  Raspberry Pi 5 or x86_64 mini PC, a USB audio interface and a touchscreen.
+  Raspberry Pi 5 or x86_64 mini PC, a USB audio interface, and a touchscreen or your phone.
 </p>
 
 <p align="center">
@@ -44,7 +44,7 @@ real time with JACK, and updates itself without risking the board.
 - **[TONE3000](https://docs.openrig.eu/using/tone3000/)**: link your account and download
   captures right on the pedalboard, with credits and licenses kept.
 - **[Live](https://docs.openrig.eu/using/live/)**: 8 scenes per preset, setlists, stomp mode,
-  tap tempo, [tuner and looper](https://docs.openrig.eu/using/tuner-looper/).
+  tap tempo, a metronome, [tuner and looper](https://docs.openrig.eu/using/tuner-looper/).
 - **[Inputs and outputs](https://docs.openrig.eu/setup/routing/)**: every input and output of
   the interface, with Send and Return blocks anywhere in the rack: a dry signal for reamping, a
   bass DI, a separate monitor mix.
@@ -62,13 +62,16 @@ It is a young project: expect rough edges, and
 ## Get started
 
 1. **[Gather the hardware](https://docs.openrig.eu/getting-started/hardware/)**: a Raspberry Pi 5
-   (or an x86_64 mini PC with AVX2, e.g. an Intel N100), a class-compliant USB audio interface, a
-   touchscreen and a micro SD card. Footswitches and a MIDI pedal are optional.
-2. **Write the image** from the [latest release](https://github.com/Siryu6/OpenRig/releases/latest):
+   (or an x86_64 mini PC with AVX2, e.g. an Intel N100), a class-compliant USB audio interface
+   and a micro SD card. A touchscreen is recommended; without a display, your phone or tablet is
+   the screen ([remote control](https://docs.openrig.eu/setup/remote/)). Footswitches and a MIDI
+   pedal are optional.
+2. **Write the image** from [openrig.eu/download](https://openrig.eu/download) or the
+   [latest release](https://github.com/Siryu6/OpenRig/releases/latest):
    [Raspberry Pi 5](https://docs.openrig.eu/getting-started/raspberry-pi/) or
    [x86_64 mini PC](https://docs.openrig.eu/getting-started/mini-pc/).
 3. **[First start](https://docs.openrig.eu/getting-started/first-start/)**: levels, Wi-Fi,
-   TONE3000 and your first sound.
+   input level, openrig.eu and TONE3000, and your first sound.
 
 Then the [tour of the screen](https://docs.openrig.eu/using/tour/) shows where everything is.
 When something goes wrong, see [Troubleshooting](https://docs.openrig.eu/help/troubleshooting/)
@@ -76,16 +79,19 @@ and the [FAQ](https://docs.openrig.eu/help/faq/).
 
 To try the app on a Linux desktop without the image, the release also holds
 `openrig-<version>-linux-x86_64.tar.gz` (and `aarch64`): it needs JACK and
-lilv (`apt install jackd2 liblilv-0-0`); start JACK, then `./pedalboard`.
+lilv (`apt install jackd2 liblilv-0-0`); start JACK, then `./pedalboard`
+(`SLINT_SCALE_FACTOR=1.3 ./pedalboard` draws everything 30 % larger).
 
 ## User guide
 
 | | |
 |---|---|
 | **Getting started** | [Hardware](https://docs.openrig.eu/getting-started/hardware/) · [Raspberry Pi 5](https://docs.openrig.eu/getting-started/raspberry-pi/) · [Mini PC](https://docs.openrig.eu/getting-started/mini-pc/) · [First start](https://docs.openrig.eu/getting-started/first-start/) |
-| **Playing** | [Tour](https://docs.openrig.eu/using/tour/) · [Rack](https://docs.openrig.eu/using/rack/) · [Block editor](https://docs.openrig.eu/using/editor/) · [Neural blocks](https://docs.openrig.eu/using/neural-blocks/) · [TONE3000](https://docs.openrig.eu/using/tone3000/) · [Presets, scenes and setlists](https://docs.openrig.eu/using/presets/) · [Live](https://docs.openrig.eu/using/live/) · [Tuner and looper](https://docs.openrig.eu/using/tuner-looper/) · [MIDI](https://docs.openrig.eu/using/midi/) |
-| **Setting up** | [Settings](https://docs.openrig.eu/setup/settings/) · [Inputs and outputs](https://docs.openrig.eu/setup/routing/) · [Updates](https://docs.openrig.eu/setup/updates/) · [Footswitches](https://docs.openrig.eu/setup/footswitches/) · [LV2 plugins](https://docs.openrig.eu/setup/lv2/) · [pedalboard.txt](https://docs.openrig.eu/setup/pedalboard-txt/) · [Performance](https://docs.openrig.eu/setup/performance/) |
+| **Playing** | [Tour](https://docs.openrig.eu/using/tour/) · [Rack](https://docs.openrig.eu/using/rack/) · [Block editor](https://docs.openrig.eu/using/editor/) · [Plugin views](https://docs.openrig.eu/using/plugin-views/) · [Neural blocks](https://docs.openrig.eu/using/neural-blocks/) · [TONE3000](https://docs.openrig.eu/using/tone3000/) · [Presets, scenes and setlists](https://docs.openrig.eu/using/presets/) · [Rig files](https://docs.openrig.eu/using/rig-files/) · [Live](https://docs.openrig.eu/using/live/) · [Encoder](https://docs.openrig.eu/using/encoder/) · [Tuner and looper](https://docs.openrig.eu/using/tuner-looper/) · [MIDI](https://docs.openrig.eu/using/midi/) |
+| **openrig.eu** | [Rigs on openrig.eu](https://docs.openrig.eu/using/rigs/) · [Link your pedalboard](https://docs.openrig.eu/using/link/) · [Your board](https://docs.openrig.eu/using/hardware/) |
+| **Setting up** | [Settings](https://docs.openrig.eu/setup/settings/) · [Inputs and outputs](https://docs.openrig.eu/setup/routing/) · [Updates](https://docs.openrig.eu/setup/updates/) · [Backup and restore](https://docs.openrig.eu/setup/backup/) · [USB drives](https://docs.openrig.eu/setup/usb-drives/) · [Footswitches and knob boards](https://docs.openrig.eu/setup/footswitches/) · [Plugin store](https://docs.openrig.eu/setup/store/) · [LV2 plugins](https://docs.openrig.eu/setup/lv2/) · [Remote control](https://docs.openrig.eu/setup/remote/) · [pedalboard.txt](https://docs.openrig.eu/setup/pedalboard-txt/) · [Performance](https://docs.openrig.eu/setup/performance/) |
 | **Help** | [Troubleshooting](https://docs.openrig.eu/help/troubleshooting/) · [SSH access](https://docs.openrig.eu/help/ssh/) · [FAQ](https://docs.openrig.eu/help/faq/) |
+| **Developers** | [Build from source](https://docs.openrig.eu/dev/build/) · [How it works](https://docs.openrig.eu/dev/architecture/) · [Contributing](https://docs.openrig.eu/dev/contributing/) |
 
 The guide is built from [Siryu6/openrig-doc](https://github.com/Siryu6/openrig-doc):
 fixes are welcome there.
@@ -146,8 +152,8 @@ chain and outputs 1 and 2 play its left and right sides, unless
 chain; for each output or pair: the main mix, one of four sends or an input
 passed through, level, balance, mute, solo, polarity, and how a stereo
 source plays on a single output). With a single playback port, both sides
-are summed on it. The outputs are set in ⋮ →
-Routing. In the rack, a Send block copies the signal at its place to a send
+are summed on it. The outputs and their EQ are set in ⋮ →
+Routing & EQ. In the rack, a Send block copies the signal at its place to a send
 and a Return block brings an input in; see [docs/ROUTING.md](docs/ROUTING.md).
 `in_1`, `out_1` and `out_2` keep their former names as aliases
 (`guitar_in`, `out_left`, `out_right`). Without JACK, the UI still starts
@@ -155,7 +161,7 @@ with audio disabled.
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `PEDALBOARD_DATA_DIR` | platform data dir (`~/.local/share/pedalboard` on Linux) | Presets, setlists, session, `models/` (NAM models and IRs) |
+| `PEDALBOARD_DATA_DIR` | platform data dir (`~/.local/share/pedalboard` on Linux) | Presets, setlists, block settings (`block-presets/`), session, `models/` (NAM models and IRs) |
 | `PEDALBOARD_TONE3000_CLIENT_ID` | unset | Uses the publishable key (`t3k_pub_…`) of your own TONE3000 application instead of OpenRig's, when none is saved |
 | `OPENRIG_TONE3000_CLIENT_ID` | OpenRig's key | At build time: the publishable key built in |
 | `PEDALBOARD_MEDIA_DIR` | unset | Folder whose subfolders are taken as USB drives (rigs and backups), instead of the system's mount points |
@@ -170,14 +176,15 @@ with audio disabled.
 | `PEDALBOARD_EXIT_ON_AUDIO_CHANGE` | unset | Quit when the JACK server stops or starts (the OS launcher starts the UI again) |
 | `PEDALBOARD_POWER_REQUEST` | unset | File where Power off / Restart is requested (set by the OS launcher; shows the menu entry) |
 | `PEDALBOARD_DRIVES_DIR` | unset | Folder of the OS helper that ejects USB drives (set by the OS launcher; shows the Eject buttons) |
-| `PEDALBOARD_DISPLAY` | `auto` | `screen`, or `remote`: the UI for the remote control's Editor, drawn in memory (see [docs/REMOTE.md](docs/REMOTE.md)) |
+| `PEDALBOARD_DISPLAY` | `auto` | `screen`, or `remote`: headless, the UI runs offscreen and is streamed to the remote control's Editor (see [docs/REMOTE.md](docs/REMOTE.md)) |
 | `PEDALBOARD_REMOTE_PORT` | `80`, then `8080` | Port of the remote control's web server |
 | `PEDALBOARD_ALIVE_FILE` | unset | File written again every second while the UI runs (set by the OS launcher, to tell an app update that hangs) |
+| `PEDALBOARD_UPDATE_SETTLED` | unset | `1`: no update is on trial, so store copies of the plugins shipped with the app that are no newer are deleted at start (set by the OS launcher) |
 
 Switches and encoder are wired between the GPIO and ground (internal
 pull-ups); the GPIOs are set in Settings → Hardware. External encoder
 boards go on the I2C bus (SDA GPIO 2, SCL GPIO 3, 3.3 V), enabled in the
-OS image.
+OS image, where the `gpio` group can open `/dev/i2c-*`.
 
 Do not wire switches to the GPIOs an audio HAT uses. 2-channel I2S HATs
 take GPIO 18–21. 8-channel HATs (HiFiBerry DAC8x, RaspiAudio 8x8) take
@@ -223,7 +230,11 @@ requests run `cargo fmt`, `cargo clippy` and `cargo test`
 
 ```
 src/
-├── main.rs              UI wiring (callbacks, polling and monitor timers)
+├── main.rs              UI wiring: setup and callbacks
+├── rack_ui.rs           The rack: chain view, block editor, selection, pictures
+├── models_ui.rs         Model and IR file choices of a block
+├── timers.rs            Polling, monitor, audio watch and alive timers
+├── status.rs            Status bar toasts (pinned, with an action)
 ├── bin/splash.rs        Boot logo on the Linux framebuffer (feature splash, OS image)
 ├── bin/bench.rs         pedalboard-bench: times a rig of NAM blocks on 1 to 8 cores
 ├── gpio.rs              Footswitches, encoder and I2C encoder polling (feature gpio)
@@ -238,6 +249,7 @@ src/
 ├── wifi.rs              Wi-Fi through NetworkManager (nmcli): scan, join, forget
 ├── wifi_ui.rs           Settings → Wi-Fi (worker thread running nmcli)
 ├── update.rs            Updates: latest GitHub release, app or system, download, request to the OS updater
+├── version.rs           Version numbers compared the same way for app releases and catalog packages
 ├── update_ui.rs         ⋮ → Updates (worker thread: check, download, install)
 ├── download.rs          Downloads of a known size and SHA-256 (store archives, update bundles)
 ├── menu_ui.rs           The ⋮ menu: its items, from what the build and the system offer
@@ -247,26 +259,34 @@ src/
 ├── hardware.rs          What is wired (footswitch / encoder GPIOs, I2C boards): hardware.json, environment defaults
 ├── i2c_encoders.rs      I2C encoder boards (seesaw, M5Stack 8Encoder, 8Angle pots): protocol, events, LEDs, a simulated bus
 ├── audio/
-│   ├── jack_client.rs   JACK callback: tuner → effects → looper
+│   ├── jack_client.rs   JACK callback: tuner → effects → looper → metronome
 │   ├── chain_switcher.rs  Builder thread, crossfade, live commands
 │   ├── dsp_pool.rs      DSP worker threads: the chain on several cores
 │   ├── engine.rs        Audio engine handle
 │   ├── split_chain.rs   ChainNode / SplitType (chain description)
-│   ├── tuner.rs, looper.rs
+│   ├── tuner.rs
+│   ├── looper.rs        Looper (looper/: controls, timing, snapshots)
+│   ├── metronome.rs     Metronome on the transport's beats
+│   ├── click.rs         Click sound of the metronome and the looper
 ├── plugins/
 │   ├── lv2_host.rs      lilv discovery (rescanned live) and instantiation
+│   ├── bundled.rs       LV2 plugins shipped with the app (OpenRig FX on the image)
+│   ├── lv2_dir.rs       An LV2 folder: bundle names, store receipts (scan, store, backups)
 │   ├── lv2_features.rs  URID map/unmap, options
 │   ├── lv2_worker.rs    LV2 Worker: slow plugin jobs on a thread of their own
 │   ├── atom.rs          Atom input events: transport (time:Position) and MIDI
 │   ├── instance.rs      Running plugin with pre-connected buffers
 │   ├── dsp.rs           Small DSP blocks: cuts, noise gate, tone stack
 │   ├── chain.rs         Real-time chain (plugins + splits), ChainSpec/ChainCommand
+│   │                    (chain/: splits, routes, signal map, waves for the DSP pool)
 │   ├── nam.rs           NAM model loading and processing (FFI to native/)
 │   ├── ir.rs            Impulse responses: WAV loading, resampling, convolution
 │   └── scanner.rs       Plugin catalogue (+ built-in and demo blocks)
 ├── midi.rs              MIDI parsing, the Helix-style map, clock tracker, heel / toe ranges
 ├── state/               AppState (single source of truth for the chain, presets,
-│                        setlists, session), scenes of a preset, tap tempo, learned CCs
+│                        setlists, session), scenes of a preset, tap tempo, learned CCs;
+│                        app_state/ holds its parts (files, session, presets, stomps,
+│                        settings, MIDI learn, chain edits), chain_state.rs the chain tree
 ├── presets/             Preset and setlist storage (JSON files written atomically;
 │                        setlists are `Scene` there)
 └── ui/                  Chain layout (block positions, connectors), view models, text editing
@@ -291,7 +311,7 @@ Three threads share the chain:
   hands the finished chain to the audio thread, with the live commands
   received meanwhile replayed on it.
 - **JACK callback**: tuner → effects (with their returns and sends) →
-  looper → output router, with preallocated buffers,
+  looper → metronome → output router, with preallocated buffers,
   `try_lock` only, and atomics for the DSP meter. A new chain is crossfaded in;
   the old one is dropped off the audio thread.
 
@@ -307,9 +327,10 @@ Three threads share the chain:
 - [docs/ROUTING.md](docs/ROUTING.md): inputs, outputs, sends and returns, `routing.json`
 - [docs/STORE.md](docs/STORE.md): the plugin store: charter, signed index, install and removal
 - [docs/BACKUP.md](docs/BACKUP.md): backup and restore: what is saved, the archive format, safety
+- [docs/RIGS.md](docs/RIGS.md): rigs: the `.openrig` format, export and import, the openrig.eu
+  client (browse, link, favourites, publish)
 - [docs/NEURAL_MODELS.md](docs/NEURAL_MODELS.md): the Amp / Amp + Cab / Pedal / Cabinet /
   Space blocks, TONE3000, roadmap
-- [PROJECT_STATUS.md](PROJECT_STATUS.md): what works, what is left
 
 ## License
 

@@ -10,11 +10,9 @@ use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use tracing::warn;
 
-use super::index::{valid_bundle, valid_relative, Artifact, Package};
+use super::index::{valid_relative, Artifact, Package};
 use crate::persist::{sync_dir, write_atomic};
-
-/// Receipt file in a bundle installed by the store
-pub const RECEIPT: &str = ".openrig.json";
+use crate::plugins::lv2_dir::{self, valid_bundle, RECEIPT};
 /// Upper bound of what one bundle may unpack to
 const MAX_BUNDLE_BYTES: u64 = 512 * 1024 * 1024;
 /// Upper bound of a decompressed .tar.xz, written to the disk whole
@@ -44,20 +42,13 @@ pub struct Installed {
     pub receipt: Option<Receipt>,
 }
 
-/// The bundles of `lv2_dir`, with their receipt when the store put them there
-pub fn installed(lv2_dir: &Path) -> Vec<Installed> {
-    let Ok(entries) = fs::read_dir(lv2_dir) else {
-        return Vec::new();
-    };
-    let mut found: Vec<Installed> = entries
-        .flatten()
-        .filter(|e| e.path().is_dir())
-        .filter_map(|e| {
-            let bundle = e.file_name().into_string().ok()?;
-            if !bundle.ends_with(".lv2") || bundle.starts_with('.') {
-                return None;
-            }
-            let receipt = fs::read(e.path().join(RECEIPT))
+/// The bundles of the LV2 folder `dir`, with their receipt when the store put
+/// them there
+pub fn installed(dir: &Path) -> Vec<Installed> {
+    lv2_dir::bundles(dir)
+        .into_iter()
+        .map(|bundle| {
+            let receipt = fs::read(dir.join(&bundle).join(RECEIPT))
                 .ok()
                 .and_then(|bytes| match serde_json::from_slice(&bytes) {
                     Ok(receipt) => Some(receipt),
@@ -66,11 +57,9 @@ pub fn installed(lv2_dir: &Path) -> Vec<Installed> {
                         None
                     }
                 });
-            Some(Installed { bundle, receipt })
+            Installed { bundle, receipt }
         })
-        .collect();
-    found.sort_by(|a, b| a.bundle.cmp(&b.bundle));
-    found
+        .collect()
 }
 
 /// Unpack `bundle` of `package` from `archive` (already checked against
@@ -157,16 +146,10 @@ pub fn remove(lv2_dir: &Path, bundle: &str) -> Result<()> {
     if !valid_bundle(bundle) {
         bail!("Invalid bundle name: {bundle}");
     }
-    let target = lv2_dir.join(bundle);
-    if read_receipt(&target).is_none() {
+    if read_receipt(&lv2_dir.join(bundle)).is_none() {
         bail!("{bundle} was not installed by the store: remove it by hand");
     }
-    // Out of the LV2 path at once, then deleted
-    let doomed = lv2_dir.join(format!(".removed-{}", uuid::Uuid::new_v4()));
-    fs::rename(&target, &doomed).with_context(|| format!("Cannot remove {bundle}"))?;
-    sync_dir(lv2_dir);
-    fs::remove_dir_all(&doomed).with_context(|| format!("Cannot remove {bundle}"))?;
-    Ok(())
+    lv2_dir::remove(lv2_dir, bundle)
 }
 
 /// Leftovers of an interrupted install or removal
@@ -202,6 +185,8 @@ fn unpack(archive: &Path, format: &str, prefix: &str, dest: &Path) -> Result<usi
     match format {
         "tar.gz" => unpack_tar(flate2::read::GzDecoder::new(file), prefix, dest),
         "tar.xz" => unpack_tar_xz(file, prefix, dest),
+        "tar.bz2" => unpack_tar(bzip2::read::MultiBzDecoder::new(file), prefix, dest),
+        "zip" => unpack_zip(file, prefix, dest),
         // Some projects only publish Debian packages: their files are in
         // the data.tar.* member (`root` is then usr/lib/lv2)
         "deb" => {
@@ -303,6 +288,50 @@ fn deb_data<R: Read>(mut deb: R) -> Result<(String, std::io::Take<R>)> {
             return Err(damaged());
         }
     }
+}
+
+fn unpack_zip(reader: impl Read + Seek, prefix: &str, dest: &Path) -> Result<usize> {
+    let damaged = |e: zip::result::ZipError| anyhow::anyhow!("The downloaded zip is damaged: {e}");
+    let mut archive = zip::ZipArchive::new(reader).map_err(damaged)?;
+    let mut files = 0;
+    let mut total = 0u64;
+    for i in 0..archive.len() {
+        let mut entry = archive.by_index(i).map_err(damaged)?;
+        let path = entry.name().map_err(damaged)?.replace('\\', "/");
+        let path = path.trim_start_matches("./").trim_end_matches('/');
+        let Some(rest) = path.strip_prefix(prefix).and_then(|r| r.strip_prefix('/')) else {
+            continue;
+        };
+        if !valid_relative(rest) {
+            bail!("Unsafe path in the archive: {path}");
+        }
+        let out = dest.join(rest);
+        if entry.is_dir() {
+            fs::create_dir_all(&out).with_context(|| format!("Cannot create {}", out.display()))?;
+        } else if entry.is_file() {
+            if let Some(parent) = out.parent() {
+                fs::create_dir_all(parent)
+                    .with_context(|| format!("Cannot create {}", parent.display()))?;
+            }
+            let mut file =
+                File::create(&out).with_context(|| format!("Cannot write {}", out.display()))?;
+            // The sizes a zip declares may lie: count what is written
+            let left = MAX_BUNDLE_BYTES - total;
+            let written = std::io::copy(&mut (&mut entry).take(left + 1), &mut file)
+                .and_then(|n| file.sync_all().map(|()| n))
+                .with_context(|| format!("Cannot write {}", out.display()))?;
+            if written > left {
+                bail!("The bundle is too large");
+            }
+            total += written;
+            set_mode(&out, rest.ends_with(".so"));
+            files += 1;
+        } else {
+            // Links and special files are not taken
+            warn!(path = %path, "Archive entry skipped");
+        }
+    }
+    Ok(files)
 }
 
 fn unpack_tar(reader: impl Read, prefix: &str, dest: &Path) -> Result<usize> {
@@ -589,6 +618,74 @@ mod tests {
         let archive = archive(&dir, &[("demo-1.0/Other.lv2/manifest.ttl", "x")], None);
         assert!(install(&lv2, &package(), &artifact(), "Demo.lv2", vec![], &archive).is_err());
         assert!(fs::read_dir(&lv2).unwrap().next().is_none());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A zip with `files` (path, content) and a symlink
+    fn zip(dir: &Path, files: &[(&str, &str)]) -> PathBuf {
+        use std::io::Write as _;
+        let path = dir.join("demo.zip");
+        let mut zip = zip::ZipWriter::new(File::create(&path).unwrap());
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        for (name, content) in files {
+            zip.start_file(*name, options).unwrap();
+            zip.write_all(content.as_bytes()).unwrap();
+        }
+        zip.add_symlink("demo-1.0/Demo.lv2/link", "/etc/passwd", options)
+            .unwrap();
+        zip.finish().unwrap();
+        path
+    }
+
+    #[test]
+    fn installs_a_bundle_from_a_zip() {
+        let dir = temp();
+        let lv2 = dir.join("lv2");
+        let archive = zip(
+            &dir,
+            &[
+                ("demo-1.0/Demo.lv2/manifest.ttl", "@prefix lv2: <x> ."),
+                ("demo-1.0/Demo.lv2/demo.so", "elf"),
+                ("demo-1.0/README", "readme"),
+            ],
+        );
+        let artifact = Artifact {
+            format: "zip".into(),
+            ..artifact()
+        };
+        install(&lv2, &package(), &artifact, "Demo.lv2", vec![], &archive).unwrap();
+        assert!(lv2.join("Demo.lv2/manifest.ttl").is_file());
+        assert!(lv2.join("Demo.lv2/demo.so").is_file());
+        assert!(!lv2.join("Demo.lv2/link").exists());
+
+        let escaping = zip(&dir, &[("demo-1.0/Demo.lv2/../../../escape", "x")]);
+        remove(&lv2, "Demo.lv2").unwrap();
+        assert!(install(&lv2, &package(), &artifact, "Demo.lv2", vec![], &escaping).is_err());
+        assert!(!dir.join("escape").exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn installs_a_bundle_from_a_tar_bz2() {
+        let dir = temp();
+        let lv2 = dir.join("lv2");
+        let gz = archive(&dir, &[("demo-1.0/Demo.lv2/manifest.ttl", "x")], None);
+        // Same tar, compressed with bzip2 instead
+        let mut tar = Vec::new();
+        flate2::read::GzDecoder::new(File::open(&gz).unwrap())
+            .read_to_end(&mut tar)
+            .unwrap();
+        let path = dir.join("demo.tar.bz2");
+        let mut bz = bzip2::write::BzEncoder::new(File::create(&path).unwrap(), Default::default());
+        bz.write_all(&tar).unwrap();
+        bz.finish().unwrap();
+        let artifact = Artifact {
+            format: "tar.bz2".into(),
+            ..artifact()
+        };
+        install(&lv2, &package(), &artifact, "Demo.lv2", vec![], &path).unwrap();
+        assert!(lv2.join("Demo.lv2/manifest.ttl").is_file());
         fs::remove_dir_all(dir).unwrap();
     }
 }

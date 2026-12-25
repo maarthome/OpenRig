@@ -6,7 +6,9 @@ use super::chain::ramp;
 use super::dsp::Cuts;
 #[cfg(feature = "nam")]
 use super::dsp::{NoiseGate, ToneStack};
-use super::scanner::{PluginCategory, PluginInfo, PortType, DEMO_LOOKAHEAD_URI, IR_SPACE_URI};
+use super::interface_level::{self, CalibrationPort};
+use super::scanner::{PluginInfo, PortType, DEMO_LOOKAHEAD_URI};
+use super::view_infer;
 use crate::audio::latency::{self, DelayLine};
 use crate::audio::transport::Position;
 use crate::midi::RawMidi;
@@ -44,10 +46,17 @@ const BYPASS_RAMP_SECONDS: f32 = 0.01;
 const TAIL_SILENCE_SECONDS: f32 = 0.5;
 /// Below this level (about -100 dB) a tail is over
 const TAIL_FLOOR: f32 = 1e-5;
+/// A tail that never dies out (a frozen reverb, a delay feeding back on
+/// itself) is faded out after this long, like OpenRig FX plugins do; so
+/// is a chain spilling over after a preset change
+pub const TAIL_LIMIT_SECONDS: f32 = 30.0;
 /// Byte capacity of each atom port buffer
 const ATOM_CAPACITY: usize = 8192;
 /// MIDI messages kept for the next run of a plugin
 const MIDI_QUEUE: usize = 64;
+/// How long a new LV2 instance may take to apply its saved state
+#[cfg(feature = "lv2")]
+const STATE_RESTORE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Buffer of an atom port (u64 for 8-byte alignment)
 struct AtomPort {
@@ -70,19 +79,68 @@ enum Backend {
     DemoDelay(Box<DelayLine>),
     #[cfg(feature = "lv2")]
     Lv2 {
+        // Declared first: a save of the state from the UI thread must end
+        // before anything below goes
+        live: Option<(
+            std::sync::Arc<super::lv2_state::Live>,
+            super::lv2_state::LiveGuard,
+        )>,
         // Declared before the instance: its thread must stop before the
         // plugin is freed
         worker: Option<super::lv2_worker::Worker>,
-        // Declared before `_features`: the instance must be dropped first
+        // Declared before `features`: the instance must be dropped first
         // because the plugin may hold pointers into the feature data.
-        instance: lilv::instance::ActiveInstance,
-        _features: Box<super::lv2_features::FeatureSet>,
+        instance: LilvDrop<lilv::instance::ActiveInstance>,
+        features: Box<super::lv2_features::FeatureSet>,
     },
     /// Built-in neural amp; passes audio through until a model is chosen
     #[cfg(feature = "nam")]
     Nam(Box<NamBlock>),
     /// Built-in impulse response loader (cabinets, spaces)
     Ir(Box<IrBlock>),
+}
+
+/// A lilv instance freed under the lilv lock (freeing it touches the
+/// world, which the UI thread may be using to save a state)
+#[cfg(feature = "lv2")]
+struct LilvDrop<T>(std::mem::ManuallyDrop<T>);
+
+#[cfg(feature = "lv2")]
+impl<T> LilvDrop<T> {
+    fn new(value: T) -> Self {
+        Self(std::mem::ManuallyDrop::new(value))
+    }
+
+    fn into_inner(mut self) -> T {
+        // SAFETY: taken once, `self` forgotten right after: never dropped
+        let value = unsafe { std::mem::ManuallyDrop::take(&mut self.0) };
+        std::mem::forget(self);
+        value
+    }
+}
+
+#[cfg(feature = "lv2")]
+impl<T> std::ops::Deref for LilvDrop<T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+
+#[cfg(feature = "lv2")]
+impl<T> std::ops::DerefMut for LilvDrop<T> {
+    fn deref_mut(&mut self) -> &mut T {
+        &mut self.0
+    }
+}
+
+#[cfg(feature = "lv2")]
+impl<T> Drop for LilvDrop<T> {
+    fn drop(&mut self) {
+        let _lilv = super::lv2_state::lock();
+        // SAFETY: dropped once, here
+        unsafe { std::mem::ManuallyDrop::drop(&mut self.0) }
+    }
 }
 
 /// Convolution with an impulse response. Controls: level dB, mix %,
@@ -111,10 +169,13 @@ impl IrBlock {
 
 /// Model plus the gains around it. Controls: input dB, output dB,
 /// normalize, gate on/off, gate threshold dB, then bass / middle / treble on
-/// the amp blocks only, then the quality, then the EQ position (amp blocks).
+/// the amp blocks only, then the quality, then the EQ position (amp blocks),
+/// then calibrate input.
 #[cfg(feature = "nam")]
 struct NamBlock {
     model: Option<super::nam::NamModel>,
+    /// Port of the Calibrate input control
+    calibrate_port: Option<usize>,
     /// Port of the Quality control, and the quality the model runs at
     quality_port: Option<usize>,
     quality: f32,
@@ -137,9 +198,14 @@ impl NamBlock {
         let control = |port: usize| controls.get(port).copied().unwrap_or(0.0);
         let (mut input_db, mut output_db) = (control(port::NAM_INPUT), control(port::NAM_OUTPUT));
         if let Some(model) = &self.model {
+            // Normalize: the output to a standard loudness. Calibrate: the
+            // input as hard as the captured gear was hit, given the level
+            // of the audio interface
             if control(port::NAM_NORMALIZE) >= 0.5 {
-                input_db += model.input_adjustment_db();
                 output_db += model.output_adjustment_db();
+            }
+            if self.calibrate_port.is_some_and(|port| control(port) >= 0.5) {
+                input_db += model.input_adjustment_db(interface_level::for_neural_blocks());
             }
         }
         let gain = |db: f32| 10f32.powf(db / 20.0);
@@ -198,17 +264,32 @@ pub struct PluginInstance {
     /// 1.0 = fully processed, 0.0 = fully bypassed
     wet: f32,
     wet_step: f32,
-    /// Delays and reverbs keep ringing once bypassed (spillover): the
-    /// crossfade mutes their input instead of their output
+    /// Bypassed, the block lets what it holds ring out (spillover): the
+    /// crossfade mutes its input instead of its output. On by default for
+    /// delays and reverbs ([`view_infer::rings_out`]), and for plugins that
+    /// bypass themselves; the user can turn it off per block.
     trails: bool,
+    /// A delay or reverb ([`view_infer::rings_out`]): what a chain left
+    /// behind by a preset change keeps playing (spillover)
+    rings_out: bool,
+    /// A trails setting changed while the block was not fully on: taken
+    /// once it is (or stopped), so a tail is never cut short
+    pending_trails: Option<bool>,
     /// Input gain of each frame of the current chunk, with trails
     ramp: Box<[f32]>,
     /// Frames of silence out of a bypassed block with trails
     quiet: usize,
     quiet_limit: usize,
+    /// Frames a bypassed block has been ringing for, and the gain fading
+    /// its tail out once that passes `ring_limit`
+    ringing: usize,
+    ring_limit: usize,
+    tail_gain: f32,
     /// The plugin's lv2:enabled port: bypassed, it keeps running with
     /// that port at 0 and plays its own tail, without a crossfade to dry
     enabled_port: Option<usize>,
+    /// The control taking the interface input level, set before each run
+    calibration: Option<CalibrationPort>,
 
     /// Control output the plugin reports its latency on, and that latency
     /// in frames as of its last run
@@ -239,8 +320,7 @@ impl PluginInstance {
         let count = |t: PortType| info.ports.iter().filter(|p| p.port_type == t).count();
         let port_count = info.ports.iter().map(|p| p.index + 1).max().unwrap_or(0);
 
-        let info_category = info.category.clone();
-        let is_space = info.uri == IR_SPACE_URI;
+        let rings_out = view_infer::rings_out(&info);
         let mut controls = vec![0.0f32; port_count].into_boxed_slice();
         for port in &info.ports {
             controls[port.index] = port.default;
@@ -248,6 +328,10 @@ impl PluginInstance {
         let enabled_port = info.enabled_port();
         if let Some(port) = enabled_port {
             controls[port] = 1.0;
+        }
+        let calibration = info.calibration_port();
+        if let Some(port) = calibration {
+            controls[port.index] = port.value(interface_level::current());
         }
         // A plugin with no audio output has no latency to compensate
         let latency_port = info
@@ -283,14 +367,17 @@ impl PluginInstance {
             bypassed: false,
             wet: 1.0,
             wet_step: 1.0 / (sample_rate * BYPASS_RAMP_SECONDS).max(1.0),
-            trails: matches!(
-                info_category,
-                PluginCategory::Delay | PluginCategory::Reverb
-            ) || is_space,
+            trails: rings_out || enabled_port.is_some(),
+            rings_out,
+            pending_trails: None,
             ramp: block(),
             quiet: 0,
             quiet_limit: (sample_rate * TAIL_SILENCE_SECONDS) as usize,
+            ringing: 0,
+            ring_limit: (sample_rate * TAIL_LIMIT_SECONDS) as usize,
+            tail_gain: 1.0,
             enabled_port,
+            calibration,
             latency_port,
             latency: 0,
             max_latency: latency::max_latency(sample_rate),
@@ -310,47 +397,62 @@ impl PluginInstance {
         let mut this = Self::with_buffers(info, instance_id, sample_rate, max_block);
         if demo_delay {
             this.backend = Backend::DemoDelay(Box::new(DelayLine::new(sample_rate)));
-            this.settle_latency();
         }
         this
     }
 
     /// Run the plugin once on silence, off the audio thread, so that it
     /// gives its latency before it plays (LV2 only reports it from a run).
-    /// Its dry delay lines, fresh, take that latency at once.
-    fn settle_latency(&mut self) {
+    /// Call it once its parameters, files and bypass are set: the latency
+    /// is the one of those settings (a mode can change it), and the plugin
+    /// starts on them instead of moving to them from its defaults while it
+    /// plays. Its dry delay lines start at that latency, and a change
+    /// from there fades along with the plugin's own.
+    pub fn settle_latency(&mut self) {
         if self.latency_port.is_some() {
             for input in &mut self.audio_in {
                 input.fill(0.0);
             }
             self.reset_atoms();
             self.run(self.max_block);
+            for line in self.dry.iter_mut().flat_map(|dry| dry.iter_mut()) {
+                line.start_at(self.latency);
+            }
         }
     }
 
-    /// Instantiate, connect and activate a real LV2 plugin
+    /// Instantiate, connect and activate a real LV2 plugin of `world`, and
+    /// give it `state` (made by [`super::lv2_state::Live::save`]) if any;
+    /// the files of its state are kept in `data_dir`
     #[cfg(feature = "lv2")]
+    #[allow(clippy::too_many_arguments)]
     pub fn lv2(
         world: &lilv::World,
         info: PluginInfo,
         instance_id: usize,
         sample_rate: f32,
         max_block: usize,
+        data_dir: &std::path::Path,
+        state: Option<&str>,
     ) -> anyhow::Result<Self> {
         use super::lv2_features::{map_uri, FeatureSet, ATOM_CHUNK, ATOM_SEQUENCE};
 
         debug!(uri = %info.uri, sample_rate, "Instantiating LV2 plugin");
-        let plugin = world
-            .plugins()
-            .plugin(&world.new_uri(&info.uri))
-            .ok_or_else(|| anyhow::anyhow!("Plugin not in LV2 world: {}", info.uri))?;
-
-        let features = Box::new(FeatureSet::new(sample_rate, max_block));
-        // SAFETY: the features (and what they point to) outlive the
-        // instance: both are kept in `Backend::Lv2`, the instance dropped
-        // first
-        let mut instance = unsafe { plugin.instantiate(sample_rate as f64, features.features()) }
-            .ok_or_else(|| anyhow::anyhow!("Failed to instantiate {}", info.name))?;
+        let features = Box::new(FeatureSet::new(sample_rate, max_block, data_dir));
+        let (plugin, instance) = {
+            let _lilv = super::lv2_state::lock();
+            let plugin = world
+                .plugins()
+                .plugin(&world.new_uri(&info.uri))
+                .ok_or_else(|| anyhow::anyhow!("Plugin not in LV2 world: {}", info.uri))?;
+            // SAFETY: the features (and what they point to) outlive the
+            // instance: both are kept in `Backend::Lv2`, the instance
+            // dropped first
+            let instance = unsafe { plugin.instantiate(sample_rate as f64, features.features()) }
+                .ok_or_else(|| anyhow::anyhow!("Failed to instantiate {}", info.name))?;
+            (plugin, instance)
+        };
+        let mut instance = LilvDrop::new(instance);
 
         let uri = info.uri.clone();
         let mut this = Self::with_buffers(info, instance_id, sample_rate, max_block);
@@ -411,7 +513,7 @@ impl PluginInstance {
 
         this.reset_atoms();
         // SAFETY: every port is connected
-        let instance = unsafe { instance.activate() };
+        let instance = LilvDrop::new(unsafe { instance.into_inner().activate() });
         // Plugins doing slow jobs (loading files, applying a state) off
         // the audio thread
         // (lilv returns None when the plugin has no extension_data)
@@ -433,13 +535,79 @@ impl PluginInstance {
             }?),
             None => None,
         };
+        // SAFETY: the URI asks for the State interface, only checked for
+        let stateful = unsafe {
+            instance
+                .instance()
+                .extension_data::<std::ffi::c_void>(super::lv2_state::INTERFACE)
+                .is_some()
+        };
+        let live = if stateful {
+            // SAFETY: an instance of `plugin` from `world`; it and its
+            // features outlive the guard (dropped first in `Backend::Lv2`)
+            unsafe {
+                super::lv2_state::Live::new(
+                    &uri,
+                    world,
+                    plugin,
+                    instance.instance(),
+                    features.save_features(),
+                )
+            }
+        } else {
+            None
+        };
         this.backend = Backend::Lv2 {
+            live,
             worker,
             instance,
-            _features: features,
+            features,
         };
-        this.settle_latency();
+        if let Some(state) = state.filter(|_| stateful) {
+            this.restore_state(world, state);
+        }
         Ok(this)
+    }
+
+    /// Give a new instance its saved state, then run it on silence until
+    /// it has applied it (its worker is idle)
+    #[cfg(feature = "lv2")]
+    fn restore_state(&mut self, world: &lilv::World, state: &str) {
+        let Backend::Lv2 {
+            instance, features, ..
+        } = &self.backend
+        else {
+            return;
+        };
+        // SAFETY: a new instance, not running anywhere yet; the features
+        // live as long as it
+        let restored = unsafe {
+            super::lv2_state::restore(
+                world,
+                &self.info.uri,
+                instance.instance(),
+                &features.restore_features(),
+                state,
+            )
+        };
+        match restored {
+            Ok(()) => self.run_until_idle(STATE_RESTORE_TIMEOUT),
+            Err(e) => warn!(
+                plugin = %self.info.name,
+                error = format_args!("{e:#}"),
+                "Saved plugin state not restored"
+            ),
+        }
+    }
+
+    /// What saves the state of this instance from another thread, for
+    /// plugins with the state interface
+    #[cfg(feature = "lv2")]
+    pub fn live_state(&self) -> Option<&std::sync::Arc<super::lv2_state::Live>> {
+        match &self.backend {
+            Backend::Lv2 { live, .. } => live.as_ref().map(|(live, _)| live),
+            _ => None,
+        }
     }
 
     /// Built-in neural amp block, loading the model at `file` if given
@@ -478,6 +646,7 @@ impl PluginInstance {
                 .find(|p| p.name == name)
                 .map(|p| p.index)
         };
+        let calibrate_port = port_named(super::scanner::NAM_CALIBRATE);
         let quality_port = port_named(super::scanner::NAM_QUALITY);
         let eq_position_port = port_named(super::scanner::NAM_EQ_POSITION);
         let dry = if eq_position_port.is_some() {
@@ -487,6 +656,7 @@ impl PluginInstance {
         };
         let mut block = NamBlock {
             model,
+            calibrate_port,
             quality_port,
             // Applied by the first process
             quality: f32::NAN,
@@ -620,14 +790,7 @@ impl PluginInstance {
                     }
                     sent += written.max(1);
                 }
-                for input in &mut self.audio_in {
-                    input.fill(0.0);
-                }
-                self.run(frames);
-                let idle = match &self.backend {
-                    Backend::Lv2 { worker, .. } => worker.as_ref().is_none_or(|w| w.is_idle()),
-                    _ => true,
-                };
+                let idle = self.run_silence(frames);
                 if sent >= sets.len() && idle {
                     break;
                 }
@@ -640,6 +803,36 @@ impl PluginInstance {
             self.reset_atoms();
         }
         let _ = (files, timeout);
+    }
+
+    /// Run once on silence; true when the plugin's worker has nothing
+    /// left to do
+    #[cfg(feature = "lv2")]
+    fn run_silence(&mut self, frames: usize) -> bool {
+        for input in &mut self.audio_in {
+            input.fill(0.0);
+        }
+        self.run(frames);
+        match &self.backend {
+            Backend::Lv2 { worker, .. } => worker.as_ref().is_none_or(|w| w.is_idle()),
+            _ => true,
+        }
+    }
+
+    /// Run on silence until the plugin's worker is idle, at most `timeout`
+    #[cfg(feature = "lv2")]
+    fn run_until_idle(&mut self, timeout: std::time::Duration) {
+        let start = std::time::Instant::now();
+        self.reset_atoms();
+        while !self.run_silence(self.max_block) {
+            if start.elapsed() > timeout {
+                warn!(plugin = %self.info.name, ?timeout, "Plugin still applying its state, going on");
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            self.reset_atoms();
+        }
+        self.reset_atoms();
     }
 
     /// Where the music is at the start of the next block given to
@@ -658,6 +851,8 @@ impl PluginInstance {
     }
 
     fn run(&mut self, frames: usize) {
+        // The interface input level may have changed since the last run
+        self.calibrate(interface_level::current());
         self.run_backend(frames);
         if let Some(port) = self.latency_port {
             let reported = self.controls.get(port).copied().unwrap_or(0.0);
@@ -666,6 +861,16 @@ impl PluginInstance {
             } else {
                 0
             };
+        }
+    }
+
+    /// Set the control taking the interface input level, if the plugin
+    /// has one, for `level`
+    fn calibrate(&mut self, level: Option<f32>) {
+        if let Some(port) = self.calibration {
+            if let Some(control) = self.controls.get_mut(port.index) {
+                *control = port.value(level);
+            }
         }
     }
 
@@ -835,6 +1040,7 @@ impl PluginInstance {
         let left = &mut left[..len];
         let mut right = right.map(|r| &mut r[..len]);
         let stereo_in = stereo_in && right.is_some();
+        self.settle_trails();
         if self.is_idle() {
             // Not run: queued notes would play late
             self.midi_len = 0;
@@ -847,7 +1053,7 @@ impl PluginInstance {
         while start < left.len() {
             let end = (start + self.max_block).min(left.len());
             let right = right.as_deref_mut().map(|r| &mut r[start..end]);
-            if self.trails {
+            if self.host_trails() {
                 self.process_trails_chunk(&mut left[start..end], right, stereo_in);
             } else {
                 self.process_chunk(&mut left[start..end], right, stereo_in);
@@ -869,6 +1075,19 @@ impl PluginInstance {
             // Nothing comes out (analysis plugin): the signal goes on
             copy_mono(left, right, stereo_in);
             return;
+        }
+        if self.bypassed && self.enabled_port.is_some() {
+            // Bypassed through its port, it plays its own tail: count the
+            // silence out of it (see `tail_over`)
+            let peak = self.audio_out[..outputs]
+                .iter()
+                .flat_map(|b| &b[..frames])
+                .fold(0.0f32, |m, s| m.max(s.abs()));
+            self.quiet = if peak < TAIL_FLOOR {
+                self.quiet + frames
+            } else {
+                0
+            };
         }
         // From here `left` and `right` are the dry signal
         self.delay_dry(left, right.as_deref_mut().filter(|_| stereo_in));
@@ -923,9 +1142,13 @@ impl PluginInstance {
             ramp(&mut self.wet, target, self.wet_step);
             *gain = self.wet;
         }
-        let ramp = &self.ramp[..frames];
         let right_in = right.as_deref().filter(|_| stereo_in);
-        fill_inputs(&mut self.audio_in, left, right_in, Some(ramp));
+        fill_inputs(
+            &mut self.audio_in,
+            left,
+            right_in,
+            Some(&self.ramp[..frames]),
+        );
         self.reset_atoms();
         self.run(frames);
 
@@ -935,25 +1158,37 @@ impl PluginInstance {
             return;
         }
         self.delay_dry(left, right.as_deref_mut().filter(|_| stereo_in));
-        let ramp = &self.ramp[..frames];
+        let gains = &self.ramp[..frames];
         let (wet_l, wet_r) = (
             &self.audio_out[0][..frames],
             &self.audio_out[outputs - 1][..frames],
         );
+        let ringing = self.bypassed && self.wet <= 0.0;
+        self.ringing = if ringing { self.ringing + frames } else { 0 };
+        // Past the limit the tail fades out, then the block stops
+        let tail_target = if self.ringing > self.ring_limit {
+            0.0
+        } else {
+            1.0
+        };
         let mut peak = 0.0f32;
         for i in 0..frames {
-            let (dry, dry_l) = (1.0 - ramp[i], left[i]);
-            peak = peak.max(wet_l[i].abs()).max(wet_r[i].abs());
+            let (dry, dry_l) = (1.0 - gains[i], left[i]);
+            ramp(&mut self.tail_gain, tail_target, self.wet_step);
+            let (wl, wr) = (wet_l[i] * self.tail_gain, wet_r[i] * self.tail_gain);
+            peak = peak.max(wl.abs()).max(wr.abs());
             match right.as_deref_mut() {
                 Some(r) => {
                     let dry_r = if stereo_in { r[i] } else { dry_l };
-                    left[i] = wet_l[i] + dry_l * dry;
-                    r[i] = wet_r[i] + dry_r * dry;
+                    left[i] = wl + dry_l * dry;
+                    r[i] = wr + dry_r * dry;
                 }
-                None => left[i] = (wet_l[i] + wet_r[i]) * 0.5 + dry_l * dry,
+                None => left[i] = (wl + wr) * 0.5 + dry_l * dry,
             }
         }
-        self.quiet = if self.bypassed && self.wet <= 0.0 && peak < TAIL_FLOOR {
+        self.quiet = if ringing && self.tail_gain <= 0.0 {
+            self.quiet_limit
+        } else if ringing && peak < TAIL_FLOOR {
             self.quiet + frames
         } else {
             0
@@ -986,10 +1221,10 @@ impl PluginInstance {
         self.latency_port.is_some()
     }
 
-    /// True for blocks that keep ringing once bypassed (delays, reverbs)
-    #[cfg(test)]
+    /// True when the block's tail rings out once bypassed: its trails
+    /// setting, a change not taken yet included
     pub fn has_trails(&self) -> bool {
-        self.trails
+        self.pending_trails.unwrap_or(self.trails)
     }
 
     /// Number of audio inputs and outputs
@@ -1036,7 +1271,34 @@ impl PluginInstance {
     pub fn set_bypass(&mut self, bypassed: bool) {
         self.bypassed = bypassed;
         self.quiet = 0;
+        self.ringing = 0;
+        self.tail_gain = 1.0;
         self.set_enabled_port();
+    }
+
+    /// Let the tail ring out once bypassed, or not. Taken at once when the
+    /// block is fully on or stopped; otherwise once it is, so a tail playing
+    /// now is not cut short.
+    pub fn set_trails(&mut self, trails: bool) {
+        self.pending_trails = Some(trails);
+        self.settle_trails();
+    }
+
+    fn settle_trails(&mut self) {
+        let Some(trails) = self.pending_trails else {
+            return;
+        };
+        let steady = (!self.bypassed && self.wet >= 1.0) || self.is_idle();
+        if steady {
+            self.trails = trails;
+            self.pending_trails = None;
+        }
+    }
+
+    /// The host plays the tail: the block has trails and no lv2:enabled
+    /// port to play it by itself
+    fn host_trails(&self) -> bool {
+        self.trails && self.enabled_port.is_none()
     }
 
     fn set_enabled_port(&mut self) {
@@ -1046,10 +1308,11 @@ impl PluginInstance {
     }
 
     /// Where the crossfade goes: to dry when bypassed, except for a plugin
-    /// that bypasses itself (lv2:enabled) and still runs. One stopped at
-    /// once (built bypassed, or by the guard) stays stopped.
+    /// that bypasses itself (lv2:enabled) with its trails on, and still
+    /// runs. One stopped at once (built bypassed, or by the guard) stays
+    /// stopped.
     fn wet_target(&self) -> f32 {
-        let runs_bypassed = self.enabled_port.is_some() && self.wet > 0.0;
+        let runs_bypassed = self.enabled_port.is_some() && self.trails && self.wet > 0.0;
         if self.bypassed && !runs_bypassed {
             0.0
         } else {
@@ -1058,7 +1321,6 @@ impl PluginInstance {
     }
 
     /// True when bypassed
-    #[cfg(test)]
     pub fn is_bypassed(&self) -> bool {
         self.bypassed
     }
@@ -1066,7 +1328,26 @@ impl PluginInstance {
     /// True when bypassed and not running: faded out, and its tail (if
     /// any) died out
     pub fn is_idle(&self) -> bool {
-        self.bypassed && self.wet <= 0.0 && (!self.trails || self.quiet >= self.quiet_limit)
+        self.bypassed && self.wet <= 0.0 && (!self.host_trails() || self.quiet >= self.quiet_limit)
+    }
+
+    /// True for a delay or reverb (see [`view_infer::rings_out`])
+    pub fn rings_out(&self) -> bool {
+        self.rings_out
+    }
+
+    /// True for a delay or reverb with its trails on that still plays:
+    /// left behind, it has a tail to spill over
+    pub fn holds_tail(&self) -> bool {
+        self.rings_out && self.has_trails() && !self.is_idle()
+    }
+
+    /// True when bypassed and silent: stopped, or a plugin bypassing
+    /// itself through its lv2:enabled port that has put out nothing for
+    /// a while (it plays its own tail, so only its output tells)
+    pub fn tail_over(&self) -> bool {
+        self.bypassed
+            && (self.is_idle() || (self.enabled_port.is_some() && self.quiet >= self.quiet_limit))
     }
 
     /// Bypass immediately, without crossfade (when building a chain, or
@@ -1076,6 +1357,8 @@ impl PluginInstance {
         self.wet = if bypassed { 0.0 } else { 1.0 };
         // Built bypassed: no tail to play
         self.quiet = if bypassed { self.quiet_limit } else { 0 };
+        self.ringing = 0;
+        self.tail_gain = 1.0;
         self.set_enabled_port();
     }
 }
@@ -1236,6 +1519,212 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// A Space block holding a long tail: an echo 1000 frames late, then a
+    /// quiet hum that lasts a second
+    fn ringing_space(prefix: &str) -> (std::path::PathBuf, PluginInstance) {
+        let mut samples = vec![0.0; 48_000];
+        samples[1000] = 0.5;
+        for s in &mut samples[1001..] {
+            *s = 0.01;
+        }
+        let (dir, path) = echo_file(prefix, &samples);
+        let info = builtin(crate::plugins::scanner::IR_SPACE_URI);
+        let mut plugin = PluginInstance::ir(info, 1, 48000.0, 64, Some(&path), None).unwrap();
+        plugin.set_parameter(2, 0.0); // normalize off
+        (dir, plugin)
+    }
+
+    /// Play an impulse into `plugin`, then `blocks` blocks of silence;
+    /// the loudest sample that came out of the silence
+    fn ring(plugin: &mut PluginInstance, blocks: usize) -> f32 {
+        let mut loudest = 0.0f32;
+        for _ in 0..blocks {
+            let mut buffer = vec![0.0f32; 64];
+            plugin.process_in_place(&mut buffer);
+            loudest = buffer.iter().fold(loudest, |m, s| m.max(s.abs()));
+        }
+        loudest
+    }
+
+    #[test]
+    fn trails_turned_off_cut_the_tail_at_the_bypass() {
+        let (dir, mut plugin) = ringing_space("pedalboard-no-trails");
+        plugin.set_trails(false);
+        assert!(!plugin.has_trails());
+        let mut buffer = vec![0.0f32; 64];
+        buffer[0] = 1.0;
+        plugin.process_in_place(&mut buffer);
+
+        // Bypassed: crossfaded to dry, the echo never comes out
+        plugin.set_bypass(true);
+        assert!(ring(&mut plugin, 20) < 1e-3);
+        assert!(plugin.is_idle());
+        // New notes pass dry
+        let mut buffer = vec![0.25f32; 64];
+        plugin.process_in_place(&mut buffer);
+        assert!(buffer.iter().all(|s| (s - 0.25).abs() < 1e-6));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_trails_change_never_cuts_a_tail_playing() {
+        let (dir, mut plugin) = ringing_space("pedalboard-trails-change");
+        let mut buffer = vec![0.0f32; 64];
+        buffer[0] = 1.0;
+        plugin.process_in_place(&mut buffer);
+        plugin.set_bypass(true);
+        ring(&mut plugin, 4);
+
+        // Turned off while it rings: the tail plays on
+        plugin.set_trails(false);
+        assert!(ring(&mut plugin, 20) > 0.05);
+        assert!(!plugin.is_idle());
+
+        // Switched on again, fully on: the change is taken, and the next
+        // bypass goes quiet
+        plugin.set_bypass(false);
+        ring(&mut plugin, 10);
+        assert!(!plugin.trails && plugin.pending_trails.is_none());
+        plugin.set_bypass(true);
+        ring(&mut plugin, 10);
+        assert!(plugin.is_idle());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn an_endless_tail_fades_out_after_the_limit() {
+        let (dir, mut plugin) = ringing_space("pedalboard-tail-limit");
+        // A short limit stands for the 30 s: the hum lasts a second
+        plugin.ring_limit = 2000;
+        let mut buffer = vec![0.0f32; 64];
+        buffer[0] = 1.0;
+        plugin.process_in_place(&mut buffer);
+        plugin.set_bypass(true);
+        // The hum still rings past the limit, then fades in 10 ms (480
+        // frames) and the block stops, long before the hum would end
+        let mut levels = Vec::new();
+        for _ in 0..60 {
+            let mut buffer = vec![0.0f32; 64];
+            plugin.process_in_place(&mut buffer);
+            levels.push(buffer.iter().fold(0.0f32, |m, s| m.max(s.abs())));
+        }
+        assert!(levels[20] > 1e-3, "rings before the limit");
+        assert!(levels[50..].iter().all(|&l| l == 0.0), "{levels:?}");
+        assert!(plugin.is_idle());
+        // Past the limit (31 blocks in) the hum only goes down
+        assert!(
+            levels[31..].windows(2).all(|w| w[1] <= w[0] + 1e-6),
+            "{levels:?}"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_interface_level_drives_a_hidden_control() {
+        use crate::plugins::interface_level::ROLE;
+        use crate::plugins::scanner::PortInfo;
+        let port = |index, port_type, symbol: &str| PortInfo {
+            index,
+            port_type,
+            name: symbol.into(),
+            symbol: symbol.into(),
+            min: -10.0,
+            max: 24.0,
+            default: -0.79,
+            ..PortInfo::default()
+        };
+        let info = PluginInfo {
+            uri: "urn:test:circuit".into(),
+            name: "Circuit".into(),
+            category: crate::plugins::scanner::PluginCategory::Distortion,
+            ports: vec![
+                port(0, PortType::AudioInput, "in"),
+                port(1, PortType::AudioOutput, "out"),
+                port(2, PortType::ControlInput, "drive"),
+                PortInfo {
+                    role: Some(ROLE.into()),
+                    ..port(3, PortType::ControlInput, "input_level")
+                },
+                port(4, PortType::ControlInput, "level"),
+            ],
+            ..PluginInfo::default()
+        };
+        // Not a parameter: not shown, saved, learned or loaded from a preset
+        let symbols: Vec<_> = info.control_inputs().map(|p| p.symbol.as_str()).collect();
+        assert_eq!(symbols, ["drive", "level"]);
+        let values = info.values_by_symbol(&[0.25, 0.5]);
+        assert!(!values.contains_key("input_level"));
+        let mut saved = values.clone();
+        saved.insert("input_level".into(), 20.0);
+        assert_eq!(info.values_from_saved(None, Some(&saved)), [0.25, 0.5]);
+
+        let mut plugin = PluginInstance::passthrough(info, 1, 48000.0, 64);
+        assert_eq!(plugin.param_ports.len(), 2);
+        // Not set (the level tests start with): the factory voicing
+        let mut buffer = [0.0f32; 64];
+        plugin.process_in_place(&mut buffer);
+        assert_eq!(plugin.controls()[3], -0.79);
+        // Set, as each run does from the shared level, in the control's range
+        plugin.calibrate(Some(8.5));
+        assert_eq!(plugin.controls()[3], 8.5);
+        plugin.calibrate(Some(30.0));
+        assert_eq!(plugin.controls()[3], 24.0);
+        plugin.calibrate(None);
+        assert_eq!(plugin.controls()[3], -0.79);
+        // Parameters still land on their own ports
+        plugin.set_parameter(1, 0.75);
+        assert_eq!(plugin.controls()[4], 0.75);
+    }
+
+    #[test]
+    fn a_plugin_bypassing_itself_obeys_its_trails() {
+        use crate::plugins::scanner::PortInfo;
+        let port = |index, port_type, enabled| PortInfo {
+            index,
+            port_type,
+            enabled,
+            name: format!("p{index}"),
+            symbol: format!("p{index}"),
+            max: 1.0,
+            default: 1.0,
+            ..PortInfo::default()
+        };
+        let info = PluginInfo {
+            uri: "urn:test:self-bypass".into(),
+            name: "Self Bypass".into(),
+            category: crate::plugins::scanner::PluginCategory::Delay,
+            ports: vec![
+                port(0, PortType::AudioInput, false),
+                port(1, PortType::AudioOutput, false),
+                port(2, PortType::ControlInput, true),
+            ],
+            ..PluginInfo::default()
+        };
+        // Trails on (the default): bypassed through its port, it runs on
+        let mut plugin = PluginInstance::passthrough(info.clone(), 1, 48000.0, 64);
+        plugin.set_bypass(true);
+        ring(&mut plugin, 20);
+        assert_eq!(plugin.controls()[2], 0.0);
+        assert!(!plugin.is_idle());
+        // Its tail is over once nothing has come out of it for a while
+        assert!(!plugin.tail_over());
+        ring(&mut plugin, 48000 / 2 / 64 + 1);
+        assert!(plugin.tail_over());
+        plugin.set_bypass(false);
+        assert!(!plugin.tail_over());
+
+        // Trails off: its port says bypassed and the host fades it to dry
+        let mut plugin = PluginInstance::passthrough(info, 1, 48000.0, 64);
+        plugin.set_trails(false);
+        plugin.set_bypass(true);
+        ring(&mut plugin, 20);
+        assert_eq!(plugin.controls()[2], 0.0);
+        assert!(plugin.is_idle() && plugin.tail_over());
+        plugin.set_bypass(false);
+        assert_eq!(plugin.controls()[2], 1.0);
+        assert!(!plugin.is_idle());
+    }
+
     #[cfg(feature = "nam")]
     #[test]
     fn nam_block_without_model_applies_gains() {
@@ -1249,6 +1738,36 @@ mod tests {
         let mut buffer = vec![0.5f32; 128];
         plugin.process_in_place(&mut buffer);
         assert!((buffer[127] - 0.5 * 10f32.powf(-6.0 / 20.0)).abs() < 1e-4);
+    }
+
+    #[cfg(feature = "nam")]
+    #[test]
+    fn nam_normalize_and_calibrate_are_separate() {
+        // Captured at +18.3 dBu, loudness -20 dB; the interface level is
+        // the default +12 dBu (tests never change it)
+        let model = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("third_party/NeuralAudio/deps/NeuralAmpModelerCore/example_models/wavenet.nam");
+        let info = builtin(crate::plugins::scanner::NAM_URI);
+        let normalize = info.parameter_index("normalize").unwrap();
+        let calibrate = info.parameter_index("calibrate").unwrap();
+        let mut plugin = PluginInstance::nam(info, 1, 48000.0, 64, Some(&model)).unwrap();
+        let mut gains_db = |normalize_on: bool, calibrate_on: bool| {
+            plugin.set_parameter(normalize, f32::from(u8::from(normalize_on)));
+            plugin.set_parameter(calibrate, f32::from(u8::from(calibrate_on)));
+            let Backend::Nam(block) = &plugin.backend else {
+                panic!("not a neural block")
+            };
+            let (input, output) = block.target_gains(&plugin.controls);
+            (20.0 * input.log10(), 20.0 * output.log10())
+        };
+        let close = |(a, b): (f32, f32), (c, d): (f32, f32)| {
+            assert!((a - c).abs() < 1e-3 && (b - d).abs() < 1e-3, "{a} {b}");
+        };
+        // Both on by default: what the single Normalize did
+        close(gains_db(true, true), (12.0 - 18.3, -18.0 + 20.0207));
+        close(gains_db(true, false), (0.0, -18.0 + 20.0207));
+        close(gains_db(false, true), (12.0 - 18.3, 0.0));
+        close(gains_db(false, false), (0.0, 0.0));
     }
 
     #[cfg(feature = "nam")]

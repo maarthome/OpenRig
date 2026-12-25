@@ -1,5 +1,6 @@
 //! MIDI on the UI thread: the commands of `pedalboard::midi` (presets,
-//! setlists, scenes, footswitches, looper, tap tempo, tuner), the controls
+//! setlists, scenes, footswitches, looper, tap tempo, tuner, navigation
+//! with the encoder's key presses), the controls
 //! learned by the blocks, the clock, and Settings → MIDI.
 //!
 //! Learning, in the block editor: tap MIDI, then touch a control and move a
@@ -35,6 +36,10 @@ const CLOCK_LOST: Duration = Duration::from_secs(1);
 const NO_TARGET: i32 = -2;
 /// `midi-learn-target` of the block's on/off switch
 const BYPASS_TARGET: i32 = -1;
+/// Most steps one navigation message moves, so a stray value (an absolute
+/// knob at 0) cannot run through a whole list
+#[cfg(feature = "midi")]
+const NAVIGATE_MAX_STEPS: u8 = 8;
 
 #[derive(Default)]
 #[cfg_attr(not(feature = "midi"), allow(dead_code))]
@@ -48,6 +53,12 @@ struct Midi {
     /// Learning: the controller moved, or the control touched, first
     learn_controller: Option<u8>,
     learn_target: Option<MidiTarget>,
+    /// Settings → MIDI: the next controller moved is the expression pedal
+    learn_expression: bool,
+    /// Navigation button presses so far; the one held down (0: none),
+    /// until it is released or a long press consumes it
+    nav_presses: u32,
+    nav_held: u32,
     timer: Option<slint::Timer>,
     #[cfg(feature = "midi")]
     io: Option<crate::midi_io::MidiIo>,
@@ -66,6 +77,8 @@ pub fn setup(
     let settings = state.midi_settings();
     app.set_midi_channel(i32::from(settings.channel));
     app.set_midi_clock(settings.clock);
+    app.set_midi_switch_release(settings.switch_release);
+    app.set_midi_expression(settings.expression.map_or(-1, i32::from));
 
     let (weak, st) = (app.as_weak(), state.clone());
     app.on_midi_channel_changed(move |channel| {
@@ -80,6 +93,25 @@ pub fn setup(
         app.set_midi_clock(on);
         if !on {
             app.set_tempo_clock(false);
+        }
+    });
+    let (weak, st) = (app.as_weak(), state.clone());
+    app.on_midi_switch_release_changed(move |on| {
+        let Some(app) = weak.upgrade() else { return };
+        st.set_midi_switch_release(on);
+        app.set_midi_switch_release(on);
+    });
+    let (weak, st) = (app.as_weak(), state.clone());
+    app.on_midi_expression_step(move |steps| {
+        let Some(app) = weak.upgrade() else { return };
+        let current = st.midi_settings().expression;
+        learn_expression(&app, false);
+        set_expression(&app, &st, pedalboard::midi::expression_step(current, steps));
+    });
+    let weak = app.as_weak();
+    app.on_midi_expression_learn(move |on| {
+        if let Some(app) = weak.upgrade() {
+            learn_expression(&app, on);
         }
     });
     let weak = app.as_weak();
@@ -115,8 +147,8 @@ pub fn setup(
         reset_learning(&app, "Cleared. Touch another control, or Done.");
     });
 
-    // Activity LED and clock loss
-    let weak = app.as_weak();
+    // Activity LED, clock loss, blocks switched off by their pedal at rest
+    let (weak, st) = (app.as_weak(), state.clone());
     let timer = slint::Timer::default();
     timer.start(
         slint::TimerMode::Repeated,
@@ -140,10 +172,17 @@ pub fn setup(
             if clock_lost {
                 app.set_tempo_clock(false);
             }
+            let rested = st.pedals_rested(now);
+            if !rested.is_empty() && crate::show_controlled(&app, &st, rested) {
+                crate::live_ui::refresh(&app, &st);
+            }
         },
     );
     MIDI.with(|m| m.borrow_mut().timer = Some(timer));
 
+    // Without MIDI support there are no sessions to gate
+    #[cfg(not(feature = "midi"))]
+    drop(network);
     #[cfg(feature = "midi")]
     {
         let (weak, st) = (app.as_weak(), state.clone());
@@ -158,11 +197,7 @@ pub fn setup(
                 app.set_midi_available(true);
                 MIDI.with(|m| m.borrow_mut().io = Some(io));
             }
-            Err(e) => {
-                error!(error = format_args!("{e:#}"), "MIDI disabled");
-                app.set_midi_available(false);
-                app.set_midi_devices(format!("MIDI unavailable: {e}").into());
-            }
+            Err(e) => unavailable(app, &format!("{e:#}")),
         }
     }
     #[cfg(not(feature = "midi"))]
@@ -176,7 +211,16 @@ fn on_event(app: &App, state: &AppState, event: crate::midi_io::MidiEvent) {
         MidiEvent::Devices(names) => app.set_midi_devices(names.join(", ").into()),
         MidiEvent::Clock(bpm) => clock(app, state, bpm),
         MidiEvent::Message(message) => on_message(app, state, message),
+        MidiEvent::Unavailable(e) => unavailable(app, &e),
     }
+}
+
+/// MIDI could not be initialized: said once, nothing is tried again
+#[cfg(feature = "midi")]
+fn unavailable(app: &App, e: &str) {
+    error!(error = e, "MIDI disabled");
+    app.set_midi_available(false);
+    app.set_midi_devices(format!("MIDI unavailable: {e}").into());
 }
 
 /// A clock is running (with its tempo when it changed): it sets the tempo,
@@ -208,6 +252,24 @@ fn on_message(app: &App, state: &AppState, message: MidiMessage) {
     app.set_midi_activity(true);
     let settings = state.midi_settings();
 
+    // Settings → MIDI: the controller moved is the expression pedal (global
+    // commands keep their meaning)
+    if let MidiMessage::Control {
+        channel,
+        controller,
+        ..
+    } = message
+    {
+        if MIDI.with(|m| m.borrow().learn_expression)
+            && settings.listens(channel)
+            && !midi::is_global(controller)
+        {
+            learn_expression(app, false);
+            set_expression(app, state, Some(controller));
+            return;
+        }
+    }
+
     // Learning in the editor: controllers go to the control being learned
     if app.get_midi_learning() && app.get_current_view() == View::Editor {
         if let MidiMessage::Control {
@@ -229,19 +291,19 @@ fn on_message(app: &App, state: &AppState, message: MidiMessage) {
         MidiAction::Program(n) => program(app, state, usize::from(n)),
         MidiAction::BankMsb(group) => MIDI.with(|m| m.borrow_mut().group = usize::from(group)),
         MidiAction::Bank(0) => {
-            if state.current_scene_id().is_some() {
+            if state.current_setlist_id().is_some() {
                 state.close_setlist();
-                crate::refresh_scenes(app, state);
+                crate::refresh_setlists(app, state);
             }
         }
         MidiAction::Bank(n) => match usize::from(n)
             .checked_sub(1)
-            .and_then(|i| state.list_scenes().into_iter().nth(i))
+            .and_then(|i| state.list_setlists().into_iter().nth(i))
         {
             Some(setlist) => {
-                if state.current_scene_id().as_ref() != Some(&setlist.id) {
-                    report(app, state.load_scene(&setlist.id));
-                    crate::refresh_scenes(app, state);
+                if state.current_setlist_id().as_ref() != Some(&setlist.id) {
+                    report(app, state.load_setlist(&setlist.id));
+                    crate::refresh_setlists(app, state);
                 }
             }
             None => show_status(app, format!("No setlist {}", n).into()),
@@ -261,6 +323,7 @@ fn on_message(app: &App, state: &AppState, message: MidiMessage) {
         }
         MidiAction::Tap => live_ui::tap(app, state),
         MidiAction::Tuner => live_ui::toggle_tuner(app),
+        MidiAction::Metronome(on) => crate::metronome_ui::set_on(app, state, on),
         MidiAction::Scene(slot) => live_ui::select_scene(app, state, slot),
         MidiAction::SceneStep(step) => live_ui::step_scene(app, state, step),
         MidiAction::Mode(mode) => live_ui::set_mode(app, state, mode),
@@ -270,8 +333,57 @@ fn on_message(app: &App, state: &AppState, message: MidiMessage) {
             Some(PresetStep::Preset(id)) => crate::load_preset(app, state, &id),
             None => {}
         },
+        MidiAction::Navigate(steps) => navigate(app, steps),
+        MidiAction::NavigateButton(down) => navigate_button(app, down),
         MidiAction::Controller { controller, value } => controlled(app, state, controller, value),
     }
+}
+
+/// CC 57: the arrow keys the encoder sends when turned
+#[cfg(feature = "midi")]
+fn navigate(app: &App, steps: i8) {
+    use slint::platform::Key;
+    let key = if steps > 0 {
+        Key::RightArrow
+    } else {
+        Key::LeftArrow
+    };
+    for _ in 0..steps.unsigned_abs().min(NAVIGATE_MAX_STEPS) {
+        crate::press_key(app, key);
+    }
+}
+
+/// CC 58: as the encoder's button, Return when released, or Escape once
+/// held for a long press
+#[cfg(feature = "midi")]
+fn navigate_button(app: &App, down: bool) {
+    use slint::platform::Key;
+    if !down {
+        if MIDI.with(|m| std::mem::take(&mut m.borrow_mut().nav_held)) != 0 {
+            crate::press_key(app, Key::Return);
+        }
+        return;
+    }
+    let press = MIDI.with(|m| {
+        let mut m = m.borrow_mut();
+        m.nav_presses = m.nav_presses.wrapping_add(1).max(1);
+        m.nav_held = m.nav_presses;
+        m.nav_presses
+    });
+    let weak = app.as_weak();
+    slint::Timer::single_shot(pedalboard::hardware::LONG_PRESS, move || {
+        let held = MIDI.with(|m| {
+            let mut m = m.borrow_mut();
+            let held = m.nav_held == press;
+            if held {
+                m.nav_held = 0;
+            }
+            held
+        });
+        if let (true, Some(app)) = (held, weak.upgrade()) {
+            crate::press_key(&app, Key::Escape);
+        }
+    });
 }
 
 /// Program Change: a slot of the setlist, or a preset of the list. The
@@ -279,16 +391,16 @@ fn on_message(app: &App, state: &AppState, message: MidiMessage) {
 /// would restart the tails).
 #[cfg(feature = "midi")]
 fn program(app: &App, state: &AppState, n: usize) {
-    if state.current_scene_id().is_some() {
+    if state.current_setlist_id().is_some() {
         if state.active_setlist_slot() != Some(n) {
             crate::setlist_slot(app, state, n);
         }
         return;
     }
     let index = MIDI.with(|m| m.borrow().group) * 128 + n;
-    match state.list_presets().get(index) {
-        Some(preset) if state.current_preset_id().as_ref() == Some(&preset.id) => {}
-        Some(preset) => crate::load_preset(app, state, &preset.id),
+    match state.preset_refs().get(index) {
+        Some((id, _)) if state.current_preset_id().as_ref() == Some(id) => {}
+        Some((id, _)) => crate::load_preset(app, state, id),
         None => show_status(app, format!("No preset {}", index + 1).into()),
     }
 }
@@ -303,6 +415,19 @@ fn controlled(app: &App, state: &AppState, controller: u8, value: u8) {
     if crate::show_controlled(app, state, changed) {
         live_ui::refresh(app, state);
     }
+}
+
+/// Wait, or stop waiting, for the expression pedal to move
+fn learn_expression(app: &App, on: bool) {
+    MIDI.with(|m| m.borrow_mut().learn_expression = on);
+    app.set_midi_expression_learning(on);
+}
+
+/// Set the expression pedal: the pedals of the chain follow it at once
+fn set_expression(app: &App, state: &AppState, controller: Option<u8>) {
+    report(app, state.set_midi_expression(controller));
+    app.set_midi_expression(state.midi_settings().expression.map_or(-1, i32::from));
+    crate::refresh_chain(app, state);
 }
 
 fn selected(app: &App) -> Option<usize> {
@@ -366,6 +491,11 @@ fn learn_touch(app: &App, state: &AppState, target: i32) {
 fn learn_controller(app: &App, state: &AppState, controller: u8) -> bool {
     let waiting = MIDI.with(|m| m.borrow().learn_target);
     if waiting.is_none() && shown_assign(app, state).is_some_and(|a| a.controller == controller) {
+        return false;
+    }
+    // Navigation keeps working while learning, so a board with no touch
+    // screen can still move to Done
+    if matches!(controller, midi::CC_NAVIGATE | midi::CC_NAVIGATE_BUTTON) {
         return false;
     }
     if midi::is_global(controller) {

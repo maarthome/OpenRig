@@ -22,6 +22,8 @@
 #   pedalboard-update app-check <file>      (UI launcher) the app tried has
 #                                           run UI_UP_SECS: kept if it wrote
 #                                           its alive file again, else stopped
+#   pedalboard-update settled               (UI launcher) true when no update,
+#                                           system or app, is on trial
 #   pedalboard-update app-exit <status> [<power request>]
 #                                           (UI launcher) the app quit: see
 #                                           app_exit
@@ -30,11 +32,12 @@
 # board's /usr/libexec/pedalboard/boot-slots switches them.
 #
 # An app update only replaces the app, for a system with the same OS_ID
-# (/etc/pedalboard-release): /data/app/<version> holds its binary, and the
-# files current, next (installed) and trying (being tried) in /data/app hold
-# a version. It runs only on the system it was installed on (same VERSION):
-# after a system update, the system's /usr/bin/pedalboard runs, and the app
-# update is forgotten once the new system is kept.
+# (/etc/pedalboard-release): /data/app/<version> holds its binary and the
+# plugins bundled with it, and the files current, next (installed) and
+# trying (being tried) in /data/app hold a version. It runs only on the
+# system it was installed on (same VERSION): after a system update, the
+# system's /usr/bin/pedalboard runs, and the app update is forgotten once
+# the new system is kept.
 
 SLOTS=/usr/libexec/pedalboard/boot-slots
 DIR=/data/update
@@ -235,9 +238,9 @@ install_app() {
 		return 1
 	fi
 	version >"$tmp/app/system" || return 1
-	# Run by the pedalboard user, whatever the umask of the caller
-	chmod 755 "$tmp/app" "$tmp/app/pedalboard" &&
-		chmod 644 "$tmp/app/version" "$tmp/app/os-id" "$tmp/app/system" || return 1
+	# Run by the pedalboard user, whatever the umask of the caller (the
+	# binary and the bundled plugins: everything readable, nothing writable)
+	chmod -R u=rwX,go=rX "$tmp/app" && chmod 755 "$tmp/app/pedalboard" || return 1
 	rm -rf "${APPS:?}/$v"
 	# $tmp goes last: app_clean does nothing while it exists
 	mv "$tmp/app" "$APPS/$v" && app_set next "$v" && rm -f "${APPS:?}/retries" &&
@@ -326,6 +329,13 @@ app_exit() {
 	app_clean
 }
 
+# No update on trial: the app that runs stays, nothing rolls back to an
+# older one (after app-start, which marks an app update tried)
+settled() {
+	[ -z "$(app_get trying)" ] || return 1
+	case "$(state)" in "trying "*) return 1 ;; esac
+}
+
 # A system kept: the app updates installed on the previous one never run
 app_forget() {
 	for f in current next; do
@@ -392,13 +402,14 @@ check) check ;;
 keep) keep ;;
 app-start) app_start ;;
 app-check) app_check "$2" ;;
+settled) settled ;;
 app-exit) app_exit "$2" "$3" ;;
 rauc-backend)
 	shift
 	rauc_backend "$@"
 	;;
 *)
-	sed -n '9,27s/^# \{0,1\}//p' "$0" >&2
+	sed -n '9,29s/^# \{0,1\}//p' "$0" >&2
 	exit 2
 	;;
 esac

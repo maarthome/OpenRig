@@ -1,8 +1,24 @@
+/// Wire callback `$setter` of the app: the body runs with the app (if it
+/// still exists) and the state, and the callback's arguments
+macro_rules! on {
+    ($app:ident, $state:ident, $setter:ident, |$a:ident, $s:ident $(, $arg:ident)*| $body:block) => {{
+        let weak = $app.as_weak();
+        let state = $state.clone();
+        $app.$setter(move |$($arg),*| {
+            let Some($a) = weak.upgrade() else { return };
+            let $s: &AppState = &state;
+            $body
+        });
+    }};
+}
+
 mod backup_ui;
+mod block_settings_ui;
 mod block_sound;
 mod browser_ui;
 #[cfg(feature = "store")]
 mod catalog_ui;
+mod chain_ui;
 mod drives_ui;
 mod dynamics_ui;
 mod eq_ui;
@@ -15,13 +31,17 @@ mod level_history;
 mod live_ui;
 mod looper_ui;
 mod menu_ui;
+mod metronome_ui;
 #[cfg(feature = "midi")]
 mod midi_io;
 mod midi_ui;
+mod models_ui;
 #[cfg(feature = "midi")]
 mod network_midi_ui;
 mod plates;
 mod plugin_view;
+mod presets_ui;
+mod rack_ui;
 #[cfg(feature = "remote")]
 mod remote_ui;
 #[cfg(feature = "rigs-online")]
@@ -29,14 +49,17 @@ mod rigs_online_ui;
 mod rigs_ui;
 mod routing_ui;
 mod scope_ui;
+mod status;
 mod step_ui;
 mod strip_ui;
 mod system_ui;
+mod timers;
 #[cfg(feature = "tone3000")]
 mod tone3000_ui;
 #[cfg(feature = "update")]
 mod update_ui;
 mod wifi_ui;
+mod zoom;
 
 use anyhow::Result;
 use pedalboard::sync::MutexExt;
@@ -55,7 +78,7 @@ use pedalboard::monitor::{self, Level, SystemMonitor};
 use pedalboard::plugins::guard::{GuardBoard, Trip};
 use pedalboard::plugins::scanner;
 use pedalboard::state::param_layout::Layout;
-use pedalboard::state::{AppState, EffectChainState, ModelPack};
+use pedalboard::state::{AppState, EffectChainState, ModelPack, SceneEdits};
 use pedalboard::ui::slint_bridge as views;
 use pedalboard::ui::{chain_layout, encoder, folders, param_format, search, text_edit};
 
@@ -74,17 +97,18 @@ mod generated {
 }
 use generated::*;
 
-/// UI refresh / polling period
-const POLL_MS: u64 = 50;
-/// How long a status message stays visible
-const STATUS_SECONDS: f32 = 4.0;
-const STATUS_ACTION_SECONDS: f32 = 8.0;
-/// The tuner shows the last note this long after the string dies out
-const TUNER_HOLD: Duration = Duration::from_millis(600);
-/// Resource monitor refresh period
-const MONITOR_MS: u64 = 1000;
-/// How often the JACK server is checked when audio is off
-const AUDIO_WATCH_MS: u64 = 3000;
+pub(crate) use presets_ui::{load_preset, refresh_presets, refresh_setlists, setlist_slot};
+use rack_ui::{arrange, drop_slots, node, param_symbol, refresh_editor, select_block, update_node};
+pub(crate) use rack_ui::{
+    block_name, block_tint, block_uri, refresh_chain, rgb, show_bypass, show_controlled,
+    store_picture,
+};
+use status::Pinned;
+pub(crate) use status::{show_status, show_status_action, show_status_pinned, StatusAction};
+use timers::{
+    start_alive_timer, start_audio_watch, start_monitor_timer, start_poll_timer, warn_if_loaded,
+};
+
 /// Set by the OS image, where a supervisor restarts the app: quit when the
 /// JACK server stops or starts late (audio interface unplugged / plugged), so
 /// the restarted app runs on the new server
@@ -92,27 +116,12 @@ const EXIT_ON_AUDIO_CHANGE: &str = "PEDALBOARD_EXIT_ON_AUDIO_CHANGE";
 /// Set by the OS image: a file the app writes `poweroff` or `reboot` to
 /// before quitting, for the supervisor to switch the board off or restart it
 const POWER_REQUEST: &str = "PEDALBOARD_POWER_REQUEST";
-/// Set by the OS image: a file the app writes again every second while its
-/// event loop runs, for the supervisor to tell a running app from a hung one
-/// (an app update on trial is kept only if it does)
-const ALIVE_FILE: &str = "PEDALBOARD_ALIVE_FILE";
-
 pub(crate) fn model<T: Clone + 'static>(items: Vec<T>) -> ModelRc<T> {
     ModelRc::new(VecModel::from(items))
 }
 
 pub(crate) fn id(value: i32) -> Option<usize> {
     usize::try_from(value).ok()
-}
-
-/// Split type from its UI name
-fn split_type(kind: &str) -> Result<SplitType> {
-    match kind {
-        "ab" => Ok(SplitType::Ab),
-        "mix" => Ok(SplitType::Mix),
-        "lr" => Ok(SplitType::Lr),
-        other => Err(anyhow::anyhow!("Unknown split type: {}", other)),
-    }
 }
 
 /// Show an error in the status toast (and the log)
@@ -158,6 +167,19 @@ pub(crate) fn ui(app: &slint::Weak<App>, f: impl FnOnce(&App) + Send + 'static) 
     });
 }
 
+/// A key pressed and released, as a keyboard sends it: the encoder and MIDI
+/// navigation drive the UI this way, so they behave as its arrow, Return
+/// and Escape keys
+#[cfg(any(feature = "gpio", feature = "midi"))]
+pub(crate) fn press_key(app: &App, key: slint::platform::Key) {
+    use slint::platform::WindowEvent;
+    let text: SharedString = key.into();
+    app.window()
+        .dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+    app.window()
+        .dispatch_event(WindowEvent::KeyReleased { text });
+}
+
 /// Borrow the state of a page for a callback; `None` (logged) when a callback
 /// run from inside another (a Slint re-entry) already holds it, so the inner
 /// one is skipped rather than panicking
@@ -183,14 +205,18 @@ pub(crate) fn restart(_app: &App) {
     });
 }
 
-/// Start this program again with the same arguments (no supervisor)
-fn start_again() {
+/// Start this program again with the same arguments, plus `env` (in
+/// place, on Unix: same process id, for the supervisor)
+fn start_again(env: Option<(&str, String)>) {
     let Ok(exe) = std::env::current_exe() else {
         error!("Cannot find the program to start again");
         return;
     };
     let mut command = std::process::Command::new(exe);
     command.args(std::env::args_os().skip(1));
+    if let Some((key, value)) = env {
+        command.env(key, value);
+    }
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -214,908 +240,123 @@ pub(crate) fn spawn(name: &str, f: impl FnOnce() + Send + 'static) -> bool {
     }
 }
 
+/// A slow task of a page: `work` on its own thread (it gets the app, to
+/// show progress), then `done` on the UI thread with what it returned.
+/// When no thread can start, `done` gets `None` at once, to put the page
+/// back as it was.
+pub(crate) fn job<T: Send + 'static>(
+    app: &App,
+    name: &str,
+    work: impl FnOnce(&slint::Weak<App>) -> T + Send + 'static,
+    done: impl FnOnce(&App, Option<T>) + Send + 'static,
+) {
+    // Shared so that `done` is still here when the thread does not start
+    let slot = std::sync::Arc::new(std::sync::Mutex::new(Some(done)));
+    let (weak, later) = (app.as_weak(), slot.clone());
+    let started = spawn(name, move || {
+        let result = work(&weak);
+        if let Some(done) = later.locked().take() {
+            ui(&weak, move |app| done(app, Some(result)));
+        }
+    });
+    if !started {
+        if let Some(done) = slot.locked().take() {
+            done(app, None);
+        }
+    }
+}
+
+/// Progress shown in whole steps: a callback called for every block of a
+/// download tells the UI only when the number shown changes
+#[cfg(any(feature = "update", feature = "store"))]
+#[derive(Default)]
+pub(crate) struct Steps(Option<u32>);
+
+#[cfg(any(feature = "update", feature = "store"))]
+impl Steps {
+    /// `done` of `total` as a step out of `steps`, when it differs from the
+    /// last one given
+    pub(crate) fn next(&mut self, done: u64, total: u64, steps: u32) -> Option<u32> {
+        let step =
+            (u128::from(done.min(total)) * u128::from(steps) / u128::from(total.max(1))) as u32;
+        (self.0 != Some(step)).then(|| {
+            self.0 = Some(step);
+            step
+        })
+    }
+}
+
 thread_local! {
     /// Counts toasts, so the same text shown twice restarts the timeout
     static STATUS_SHOWN: Cell<u32> = const { Cell::new(0) };
     /// A toast announcing a new chain, kept while that chain is built
     static PINNED: std::cell::RefCell<Option<Pinned>> = const { std::cell::RefCell::new(None) };
-}
-
-/// How long the chain errors are added to a pinned toast
-const PIN_TIME: Duration = Duration::from_secs(15);
-
-struct Pinned {
-    message: String,
-    since: std::time::Instant,
-    /// Chain errors since
-    errors: Vec<String>,
-}
-
-/// Show a toast that the errors of the chain being built (a block without
-/// its model) add to instead of replacing, for `PIN_TIME`
-pub(crate) fn show_status_pinned(app: &App, message: SharedString) {
-    PINNED.with(|p| {
-        *p.borrow_mut() = Some(Pinned {
-            message: message.to_string(),
-            since: std::time::Instant::now(),
-            errors: Vec::new(),
-        })
-    });
-    show_status(app, message);
-}
-
-/// An error of the chain builder: with the pinned toast if it is recent
-fn show_chain_error(app: &App, error: String) {
-    let merged = PINNED.with(|p| {
-        let mut pinned = p.borrow_mut();
-        match pinned.as_mut() {
-            Some(pin) if pin.since.elapsed() < PIN_TIME => {
-                pin.errors.push(error.clone());
-                Some(with_chain_errors(&pin.message, &pin.errors))
-            }
-            _ => {
-                *pinned = None;
-                None
-            }
-        }
-    });
-    show_status(app, merged.unwrap_or(error).into());
-}
-
-/// `message`, then the chain errors that came after it
-fn with_chain_errors(message: &str, errors: &[String]) -> String {
-    match errors {
-        [] => message.to_string(),
-        [one] => format!("{message}. Not loaded: {one}"),
-        [first, ..] => format!("{message}. {} blocks not loaded: {first}", errors.len()),
-    }
-}
-
-/// Show a toast for `STATUS_SECONDS`
-pub(crate) fn show_status(app: &App, message: SharedString) {
-    show_status_action(app, message, "");
-}
-
-/// Show a toast with an action button (`STATUS_ACTION_SECONDS`, to leave
-/// time to reach it)
-pub(crate) fn show_status_action(app: &App, message: SharedString, action: &str) {
-    STATUS_SHOWN.with(|n| n.set(n.get().wrapping_add(1)));
-    app.set_status_action(action.into());
-    app.set_status_message(message);
-}
-
-pub(crate) fn refresh_chain(app: &App, state: &AppState) {
-    let chain = state.chain();
-    let chain_layout::ChainLayout {
-        nodes,
-        connectors,
-        width,
-        min_y,
-        max_y,
-        ..
-    } = chain_layout::layout_chain_with(&chain.nodes, &state.signal_map(&chain));
-
-    let plate_size = plates::block_size(app, 1.0);
-    let nodes: Vec<PositionedNode> = nodes
-        .into_iter()
-        .map(|n| {
-            // An OpenRig FX block is drawn in its own look; else only a
-            // picture of the gear's face stands for the block
-            let look = (!n.is_split)
-                .then(|| state.plugin_faceplate(&n.uri))
-                .flatten();
-            let face = if n.is_split || look.is_some() {
-                None
-            } else {
-                store_picture(&n.uri).filter(|(_, face)| *face)
-            };
-            PositionedNode {
-                instance_id: n.instance_id as i32,
-                x: n.x,
-                y: n.y,
-                width: n.width,
-                height: n.height,
-                name: if n.is_split {
-                    n.name
-                } else {
-                    block_name(state, &chain, n.instance_id, &n.uri)
-                }
-                .into(),
-                is_split: n.is_split,
-                split_type: n.split_type.into(),
-                bypassed: n.bypassed,
-                ab_select_a: n.ab_select_a,
-                mix_ratio: n.mix_ratio,
-                pan_a: n.pan[0],
-                pan_b: n.pan[1],
-                kind: scanner::shape(&n.uri).into(),
-                tint: rgb(block_tint(state, &chain, n.instance_id, &n.uri)),
-                t3k: !n.is_split
-                    && chain
-                        .files
-                        .get(&n.instance_id)
-                        .and_then(|f| state.model_pack(&n.uri, f))
-                        .is_some_and(|p| p.tone3000),
-                has_picture: face.is_some(),
-                picture: face.map(|(p, _)| p).unwrap_or_default(),
-                faceplate: plates::block_face(
-                    &n.uri,
-                    look.as_ref(),
-                    state.plugin_category(&n.uri).as_ref(),
-                    plate_size,
-                ),
-            }
-        })
-        .collect();
-    let connectors: Vec<Connector> = connectors
-        .into_iter()
-        .map(|c| Connector {
-            x1: c.x1,
-            y1: c.y1,
-            x2: c.x2,
-            y2: c.y2,
-            is_stereo: c.is_stereo,
-            is_mono: c.is_mono,
-            wide: c.wide,
-        })
-        .collect();
-
-    app.set_positioned_nodes(model(nodes));
-    app.set_connectors(model(connectors));
-    app.set_chain_width(width);
-    app.set_chain_top(min_y);
-    app.set_chain_bottom(max_y);
-    app.set_stereo_mode(chain.stereo_mode);
-    refresh_editor(app, state, &chain);
-    routing_ui::chain_changed(app, state);
-    // Scenes and stomp switches follow the chain
-    live_ui::refresh(app, state);
-}
-
-/// The folder holding a tone's folder, for the folder view of the lists
-fn pack_location(pack: &ModelPack) -> &str {
-    let dir = pack
-        .files
-        .first()
-        .and_then(|f| f.rsplit_once('/'))
-        .map_or("", |(dir, _)| dir);
-    dir.rsplit_once('/').map_or("", |(location, _)| location)
-}
-
-/// Picture saved with a downloaded tone (none without TONE3000)
-fn pack_picture(pack: Option<&ModelPack>) -> slint::Image {
-    #[cfg(feature = "tone3000")]
-    if let Some(path) = pack.and_then(|p| p.picture.as_deref()) {
-        return tone3000_ui::local_picture(path);
-    }
-    let _ = pack;
-    slint::Image::default()
-}
-
-/// A choice of the model chooser: `file` of a tone
-fn pack_choice(
-    pack: &ModelPack,
-    file: &str,
-    title: SharedString,
-    subtitle: SharedString,
-    current: bool,
-) -> ModelChoice {
-    ModelChoice {
-        title,
-        subtitle,
-        image: pack_picture(Some(pack)),
-        t3k: pack.tone3000,
-        current,
-        file: file.into(),
-        location: pack_location(pack).into(),
-        folder: false,
-    }
-}
-
-/// Show the choices of the model chooser
-fn show_model_choices(app: &App, state: &AppState, choices: Vec<ModelChoice>) {
-    app.set_available_packs_pictures(choices.iter().any(|p| p.t3k));
-    app.set_available_packs(model(choices));
-    app.set_models_dir(state.models_dir().display().to_string().into());
-}
-
-/// Name of a block: blocks loading a file are named after its tone
-/// ("Boss MT-2")
-pub(crate) fn block_name(
-    state: &AppState,
-    chain: &EffectChainState,
-    instance_id: usize,
-    uri: &str,
-) -> String {
-    if let Some(name) = routing_ui::routing_block_name(uri, chain.params.get(&instance_id)) {
-        return name;
-    }
-    match chain.files.get(&instance_id) {
-        Some(file) => state
-            .model_pack(uri, file)
-            .map_or_else(|| ModelPack::preset_name(file), |p| p.short_title()),
-        None => state.plugin_name(uri),
-    }
-}
-
-/// Colour of a block: the user's, else its plate's, else the colour of its
-/// family
-pub(crate) fn block_tint(
-    state: &AppState,
-    chain: &EffectChainState,
-    instance_id: usize,
-    uri: &str,
-) -> u32 {
-    let chosen = chain.colors.get(&instance_id).map(String::as_str);
-    views::rack_color(chosen, uri, state.lv2_host.scanner().find_by_uri(uri)).1
-}
-
-/// URI of the plugin `instance_id`, if it is one
-pub(crate) fn block_uri(chain: &EffectChainState, instance_id: usize) -> Option<String> {
-    match chain.find(instance_id)? {
-        ChainNode::Plugin { uri, .. } => Some(uri.clone()),
-        ChainNode::Split { .. } => None,
-    }
-}
-
-/// The store picture of plugin `uri`, once downloaded, and whether it
-/// shows the gear's face (so may stand for its block)
-pub(crate) fn store_picture(uri: &str) -> Option<(slint::Image, bool)> {
-    #[cfg(feature = "store")]
-    return catalog_ui::picture_for(uri);
-    #[cfg(not(feature = "store"))]
-    {
-        let _ = uri;
-        None
-    }
-}
-
-pub(crate) fn rgb(value: u32) -> slint::Color {
-    slint::Color::from_rgb_u8((value >> 16) as u8, (value >> 8) as u8, value as u8)
-}
-
-/// Drop slots of the current chain for the dragged block
-fn drop_slots(state: &AppState, dragged: usize) -> Vec<chain_layout::DropSlot> {
-    let chain = state.chain();
-    chain_layout::drop_slots(&chain_layout::layout_chain(&chain.nodes), &chain, dragged)
-}
-
-/// Fill the editor with the selected node of `chain` (a snapshot of the
-/// state's chain), or clear the selection if the node is gone
-fn refresh_editor(app: &App, state: &AppState, chain: &EffectChainState) {
-    let selected =
-        id(app.get_selected_instance_id()).and_then(|i| views::selected_node_view(state, i));
-    let Some(view) = selected else {
-        app.set_selected_instance_id(-1);
-        app.set_selected_parameters(model(Vec::new()));
-        app.set_selected_eq(EqView::default());
-        app.set_selected_dyn(DynView::default());
-        app.set_selected_scope(ScopeView::default());
-        app.set_selected_file_slots(model(Vec::new()));
-        app.set_selected_factory_presets(model(Vec::new()));
-        app.set_selected_strip_factory(model(Vec::new()));
-        app.set_selected_strip_models(model(Vec::new()));
-        if app.get_current_view() == View::Editor {
-            app.set_current_view(View::Rack);
-        }
-        return;
-    };
-    let parameters: Vec<ParameterInfo> = view
-        .parameters
-        .into_iter()
-        .map(|p| ParameterInfo {
-            strip_pos: p.strip_pos.map_or(-1, |pos| pos as i32),
-            index: p.index as i32,
-            name: p.name.into(),
-            min: p.min,
-            max: p.max,
-            default: p.default,
-            value: p.value,
-            unit: p.unit.into(),
-            kind: p.kind.as_str().into(),
-            options: model(p.options.into_iter().map(SharedString::from).collect()),
-            option_values: model(p.option_values),
-            has_off: p.off_value.is_some(),
-            off_value: p.off_value.unwrap_or(0.0),
-            midi: midi_label(chain, view.instance_id, MidiTarget::Parameter(p.index)),
-        })
-        .collect();
-    let color = chain
-        .colors
-        .get(&view.instance_id)
-        .cloned()
-        .unwrap_or_default();
-    app.set_selected_auto_color(rgb(view.auto_color));
-    app.set_selected_color_value(rgb(views::block_color(&color).unwrap_or(view.auto_color)));
-    app.set_selected_color(color.into());
-    app.set_selected_plugin_name(view.name.into());
-    app.set_selected_plugin_category(view.category.into());
-    plates::refresh_editor(
-        app,
-        &view.uri,
-        view.faceplate.as_ref(),
-        state.plugin_category(&view.uri).as_ref(),
-    );
-    app.set_selected_plugin_bypassed(view.bypassed);
-    app.set_selected_bypass_midi(midi_label(chain, view.instance_id, MidiTarget::Bypass));
-    app.set_selected_strip_count(parameters.iter().filter(|p| p.strip_pos >= 0).count() as i32);
-    app.set_selected_parameters(model(parameters));
-    plugin_view::refresh(app, state);
-    app.set_selected_uses_file(view.uses_file);
-    let pack = match chain.find(view.instance_id) {
-        Some(ChainNode::Plugin { uri, .. }) if !view.file.is_empty() => {
-            state.model_pack(uri, &view.file)
-        }
-        _ => None,
-    };
-    let labels = pack
-        .as_ref()
-        .map(ModelPack::preset_labels)
-        .unwrap_or_default();
-    let presets: Vec<ModelChoice> = pack
-        .iter()
-        .flat_map(|p| &p.files)
-        .zip(&labels)
-        .map(|(f, label)| ModelChoice {
-            title: label.as_str().into(),
-            subtitle: SharedString::new(),
-            image: Default::default(),
-            t3k: false,
-            file: f.as_str().into(),
-            current: *f == view.file,
-            ..Default::default()
-        })
-        .collect();
-    let preset_name = presets.iter().find(|p| p.current).map_or_else(
-        || ModelPack::preset_name(&view.file).into(),
-        |p| p.title.clone(),
-    );
-    app.set_selected_file_title(
-        pack.as_ref()
-            .map(|p| p.title.clone())
-            .unwrap_or_default()
-            .into(),
-    );
-    app.set_selected_file_subtitle(
-        pack.as_ref()
-            .and_then(|p| p.creator.as_ref())
-            .map(|c| format!("by @{c}"))
-            .unwrap_or_default()
-            .into(),
-    );
-    app.set_selected_file_t3k(pack.as_ref().is_some_and(|p| p.tone3000));
-    app.set_selected_file_image(pack_picture(pack.as_ref()));
-    // The strip's model field: another model, then the tone's presets
-    let (strip_models, strip_model_current) = if !view.uses_file {
-        (Vec::new(), -1)
-    } else if presets.len() > 1 {
-        let current = presets
-            .iter()
-            .position(|p| p.current)
-            .map_or(-1, |i| i as i32 + 1);
-        let models = std::iter::once(SharedString::from(format!(
-            "Choose another {}…",
-            view.file_label.to_lowercase()
-        )))
-        .chain(presets.iter().map(|p| p.title.clone()))
-        .collect();
-        (models, current)
-    } else {
-        (vec![SharedString::from("Choose…")], -1)
-    };
-    app.set_selected_strip_models(model(strip_models));
-    app.set_selected_strip_model_current(strip_model_current);
-    app.set_selected_preset_name(preset_name);
-    app.set_selected_presets(model(presets));
-    app.set_selected_file(view.file.into());
-    app.set_selected_file_label(view.file_label.into());
-    app.set_selected_file_types(view.file_types.into());
-    app.set_selected_file_slots(model(file_slots(state, chain, view.instance_id)));
-    let factory = factory_presets(state, chain, view.instance_id);
-    app.set_selected_strip_factory(model(factory.iter().map(|p| p.title.clone()).collect()));
-    app.set_selected_factory_presets(model(factory));
-}
-
-/// The presets an LV2 block's bundle ships, by position
-fn factory_presets(
-    state: &AppState,
-    chain: &EffectChainState,
-    instance_id: usize,
-) -> Vec<ModelChoice> {
-    let Some(ChainNode::Plugin { uri, .. }) = chain.find(instance_id) else {
-        return Vec::new();
-    };
-    let scanner = state.lv2_host.scanner();
-    let Some(info) = scanner.find_by_uri(uri) else {
-        return Vec::new();
-    };
-    info.presets
-        .iter()
-        .enumerate()
-        .map(|(i, preset)| ModelChoice {
-            title: preset.label.as_str().into(),
-            subtitle: match preset.files.len() {
-                0 => SharedString::new(),
-                1 => "Loads a file".into(),
-                n => format!("Loads {n} files").into(),
-            },
-            image: Default::default(),
-            t3k: false,
-            file: i.to_string().into(),
-            current: false,
-            ..Default::default()
-        })
-        .collect()
-}
-
-/// The file parameters of an LV2 block, with the file each one loads
-fn file_slots(state: &AppState, chain: &EffectChainState, instance_id: usize) -> Vec<FileSlot> {
-    let Some(ChainNode::Plugin { uri, .. }) = chain.find(instance_id) else {
-        return Vec::new();
-    };
-    let Some(info) = state.lv2_host.scanner().find_by_uri(uri).cloned() else {
-        return Vec::new();
-    };
-    let files = chain.param_files.get(&instance_id);
-    info.file_params
-        .iter()
-        .map(|param| {
-            let file = files
-                .and_then(|f| f.get(&param.uri))
-                .cloned()
-                .unwrap_or_default();
-            FileSlot {
-                param: param.uri.as_str().into(),
-                label: param.label.as_str().into(),
-                name: ModelPack::preset_name(&file).into(),
-                // The tone (folder) of the file
-                folder: state
-                    .model_pack(uri, &file)
-                    .filter(|_| file.contains('/'))
-                    .map(|p| p.title)
-                    .unwrap_or_default()
-                    .into(),
-                types: match param.extensions.as_slice() {
-                    [] => "the".to_string(),
-                    exts => exts
-                        .iter()
-                        .map(|e| format!(".{e}"))
-                        .collect::<Vec<_>>()
-                        .join(" "),
-                }
-                .into(),
-                file: file.into(),
-            }
-        })
-        .collect()
-}
-
-/// "CC n" when a controller drives this target of the block
-fn midi_label(chain: &EffectChainState, instance_id: usize, target: MidiTarget) -> SharedString {
-    chain
-        .midi_controller(instance_id, target)
-        .map(|cc| format!("CC {cc}").into())
-        .unwrap_or_default()
-}
-
-/// Show a bypass change in place (a footswitch may be pressed while a knob
-/// of the editor is being dragged)
-pub(crate) fn show_bypass(app: &App, instance_id: i32, bypassed: bool) {
-    update_node(app, instance_id, |n| n.bypassed = bypassed);
-    if app.get_selected_instance_id() == instance_id {
-        app.set_selected_plugin_bypassed(bypassed);
-    }
-}
-
-/// Show what a control (a learned MIDI controller, a stomp switch) changed,
-/// in place: the knob moves without rebuilding the page. True when a block
-/// was turned on or off.
-pub(crate) fn show_controlled(
-    app: &App,
-    state: &AppState,
-    changed: impl IntoIterator<Item = (usize, MidiTarget)>,
-) -> bool {
-    let chain = state.chain();
-    let selected = app.get_selected_instance_id();
-    let mut bypass = false;
-    for (id, target) in changed {
-        match target {
-            MidiTarget::Bypass => {
-                show_bypass(app, id as i32, chain.is_enabled(id) == Some(false));
-                bypass = true;
-            }
-            MidiTarget::Parameter(index) if id as i32 == selected => {
-                let Some(value) = chain.params.get(&id).and_then(|p| p.get(index)) else {
-                    continue;
-                };
-                let rows = app.get_selected_parameters();
-                for row in 0..rows.row_count() {
-                    if let Some(mut p) = rows.row_data(row) {
-                        if p.index == index as i32 {
-                            p.value = *value;
-                            rows.set_row_data(row, p);
-                        }
-                    }
-                }
-            }
-            MidiTarget::Parameter(_) => {}
-        }
-    }
-    bypass
-}
-
-/// Update one rack node in place (keeps sliders alive while dragging)
-/// The rack node of `instance_id`
-fn node(app: &App, instance_id: i32) -> Option<PositionedNode> {
-    app.get_positioned_nodes()
-        .iter()
-        .find(|n| n.instance_id == instance_id)
-}
-
-fn update_node(app: &App, instance_id: i32, f: impl FnOnce(&mut PositionedNode)) {
-    let nodes = app.get_positioned_nodes();
-    for row in 0..nodes.row_count() {
-        if let Some(mut node) = nodes.row_data(row) {
-            if node.instance_id == instance_id {
-                f(&mut node);
-                nodes.set_row_data(row, node);
-                return;
-            }
-        }
-    }
-}
-
-pub(crate) fn refresh_presets(app: &App, state: &AppState) {
-    let presets: Vec<PresetInfo> = views::preset_views(state)
-        .into_iter()
-        .map(|p| PresetInfo {
-            id: p.id.into(),
-            name: p.name.into(),
-            description: p.description.into(),
-            plugin_count: p.plugin_count as i32,
-            modified_date: p.modified.into(),
-        })
-        .collect();
-    app.set_presets(model(presets));
-    app.set_current_preset_name(state.current_preset_name().into());
-    app.set_current_preset_id(state.current_preset_id().unwrap_or_default().into());
-}
-
-pub(crate) fn refresh_scenes(app: &App, state: &AppState) {
-    let scenes: Vec<SceneInfo> = views::scene_views(state)
-        .into_iter()
-        .map(|s| SceneInfo {
-            id: s.id.into(),
-            name: s.name.into(),
-            description: s.description.into(),
-            preset_count: s.preset_count as i32,
-        })
-        .collect();
-    let slots: Vec<SceneSlotInfo> = views::scene_slot_views(state)
-        .into_iter()
-        .map(|s| SceneSlotInfo {
-            slot_number: s.slot as i32,
-            preset_id: s.preset_id.into(),
-            preset_name: s.preset_name.into(),
-            is_empty: s.is_empty,
-            active: s.active,
-        })
-        .collect();
-    let current = state
-        .current_scene_id()
-        .and_then(|id| state.list_scenes().into_iter().find(|s| s.id == id))
-        .map(|s| s.name)
-        .unwrap_or_else(|| "No setlist".to_string());
-    app.set_scenes(model(scenes));
-    app.set_scene_slots(model(slots));
-    app.set_current_scene_name(current.into());
-    live_ui::refresh(app, state);
+    /// What the action button of the toast shown does
+    static STATUS_ACTION: Cell<Option<StatusAction>> = const { Cell::new(None) };
 }
 
 fn refresh_all(app: &App, state: &AppState) {
     refresh_chain(app, state);
     refresh_presets(app, state);
-    refresh_scenes(app, state);
-}
-
-/// Wire a callback that needs the app and the state:
-/// `on!(app, state, on_x, |app, state, arg1, arg2| { ... })`
-/// Changes the parameter layout of the plugin of `instance_id`, then shows it
-fn arrange(
-    app: &App,
-    state: &AppState,
-    instance_id: i32,
-    change: impl Fn(&views::SelectedNodeView, Layout) -> Layout,
-) {
-    let Some(view) = id(instance_id).and_then(|i| views::selected_node_view(state, i)) else {
-        return;
-    };
-    let layout = change(&view, state.param_layout(&view.uri));
-    if report(app, state.set_param_layout(&view.uri, layout)).is_some() {
-        refresh_editor(app, state, &state.chain());
-    }
-}
-
-/// Symbol of the parameter with port `index`
-fn param_symbol(view: &views::SelectedNodeView, index: i32) -> String {
-    view.parameters
-        .iter()
-        .find(|p| p.index as i32 == index)
-        .map(|p| p.symbol.clone())
-        .unwrap_or_default()
-}
-
-macro_rules! on {
-    ($app:ident, $state:ident, $setter:ident, |$a:ident, $s:ident $(, $arg:ident)*| $body:block) => {{
-        let weak = $app.as_weak();
-        let state = $state.clone();
-        $app.$setter(move |$($arg),*| {
-            let Some($a) = weak.upgrade() else { return };
-            let $s: &AppState = &state;
-            $body
-        });
-    }};
+    refresh_setlists(app, state);
 }
 
 fn setup_callbacks(app: &App, state: &Arc<AppState>) {
-    // === Chain editing ===
-    app.set_block_colors(model(
-        views::BLOCK_COLORS
-            .iter()
-            .map(|(name, label, value)| ColorChoice {
-                name: (*name).into(),
-                label: (*label).into(),
-                color: rgb(*value),
-            })
-            .collect(),
-    ));
-    on!(app, state, on_drag_started, |app, state, instance_id| {
-        let slots = id(instance_id).map_or_else(Vec::new, |i| drop_slots(state, i));
-        app.set_drop_slots(model(
-            slots
-                .into_iter()
-                .map(|s| DropSlotView { x: s.x, y: s.y })
-                .collect(),
-        ));
-    });
-    on!(
-        app,
-        state,
-        on_node_dropped,
-        |app, state, instance_id, x, y| {
-            let Some(instance_id) = id(instance_id) else {
-                return;
-            };
-            let slots = drop_slots(state, instance_id);
-            let Some(slot) = chain_layout::slot_at(&slots, x, y) else {
-                return;
-            };
-            if report(&app, state.move_node_to(instance_id, slot.place)).is_some() {
-                refresh_chain(&app, state);
-                // Keep the moved block selected
-                let nodes = app.get_positioned_nodes();
-                if let Some(index) = (0..nodes.row_count()).find(|&i| {
-                    nodes
-                        .row_data(i)
-                        .is_some_and(|n| n.instance_id == instance_id as i32)
-                }) {
-                    app.set_selected_plugin(index as i32);
-                    app.set_selected_instance_id(instance_id as i32);
-                }
-            }
-        }
-    );
-    on!(app, state, on_set_color, |app, state, instance_id, name| {
-        if let Some(instance_id) = id(instance_id) {
-            let name = Some(name.to_string()).filter(|n| views::block_color(n).is_some());
-            state.set_color(instance_id, name);
-            refresh_chain(&app, state);
-        }
-    });
-    on!(app, state, on_add_plugin_to_chain, |app, state, uri| {
-        if report(&app, state.add_plugin(&uri)).is_some() {
-            refresh_chain(&app, state);
-            warn_if_loaded(&app);
-        }
-    });
-    on!(app, state, on_add_split, |app, state, kind| {
-        let result = split_type(&kind).and_then(|kind| state.add_split(kind));
-        if report(&app, result).is_some() {
-            refresh_chain(&app, state);
-        }
-    });
-    on!(app, state, on_set_split_type, |app, state, split, kind| {
-        let result = id(split)
-            .ok_or_else(|| anyhow::anyhow!("No split selected"))
-            .and_then(|split| state.set_split_type(split, split_type(&kind)?));
-        if report(&app, result).is_some() {
-            refresh_chain(&app, state);
-        }
-    });
-    on!(
-        app,
-        state,
-        on_add_plugin_to_split,
-        |app, state, split, top, uri| {
-            let result = id(split)
-                .ok_or_else(|| anyhow::anyhow!("No split selected"))
-                .and_then(|split| state.add_plugin_to_split(split, top, &uri));
-            if report(&app, result).is_some() {
-                refresh_chain(&app, state);
-                warn_if_loaded(&app);
-            }
-        }
-    );
-    on!(
-        app,
-        state,
-        on_remove_node_by_id,
-        |app, state, instance_id| {
-            if let Some(instance_id) = id(instance_id) {
-                if report(&app, state.remove_node(instance_id)).is_some() {
-                    refresh_chain(&app, state);
-                    show_status_action(&app, "Block removed".into(), "Undo");
-                }
-            }
-        }
-    );
+    chain_ui::setup(app, state);
+    block_settings_ui::setup(app, state);
+    plugin_view::setup(app, state);
+    models_ui::setup(app, state);
+    presets_ui::setup(app, state);
+    setup_tuner(app, state);
+    setup_settings(app, state);
+    setup_power(app);
+    setup_globals(app);
+}
 
-    // The toast's action: undo the last removal
-    on!(app, state, on_status_action_clicked, |app, state| {
-        app.set_status_message(SharedString::new());
-        match report(&app, state.undo_remove()) {
-            Some(true) => refresh_chain(&app, state),
-            Some(false) => show_status(&app, "Nothing to undo".into()),
-            None => {}
+/// The tuner's mute and reference pitch
+fn setup_tuner(app: &App, state: &Arc<AppState>) {
+    let settings = state.tuner_settings();
+    app.set_tuner_mute_enabled(settings.mute);
+    app.set_tuner_reference_pitch(settings.reference_pitch);
+    let st = state.clone();
+    app.on_tuner_mute_toggled(move |enabled| st.set_tuner_mute(enabled));
+    let st = state.clone();
+    app.on_tuner_reference_pitch_changed(move |hz| st.set_tuner_reference_pitch(hz));
+}
+
+/// Settings: theme, audio interface input level and DSP cores
+fn setup_settings(app: &App, state: &Arc<AppState>) {
+    use pedalboard::plugins::interface_level::{stepped, MAX, MIN};
+    app.global::<Theme>().set_light(state.light_theme());
+    let st = state.clone();
+    app.on_light_theme_changed(move |on| st.set_light_theme(on));
+
+    show_interface_input(app, state);
+    app.set_interface_input_min(MIN);
+    app.set_interface_input_max(MAX);
+    let (weak, st) = (app.as_weak(), state.clone());
+    app.on_interface_input_step(move |delta| {
+        st.set_interface_input_level(Some(stepped(st.interface_input_level(), delta.signum())));
+        if let Some(app) = weak.upgrade() {
+            show_interface_input(&app, &st);
+        }
+    });
+    let (weak, st) = (app.as_weak(), state.clone());
+    app.on_interface_input_clear(move || {
+        st.set_interface_input_level(None);
+        if let Some(app) = weak.upgrade() {
+            show_interface_input(&app, &st);
         }
     });
 
-    // === Bypass, splits and parameters (live, no chain rebuild) ===
-    on!(
-        app,
-        state,
-        on_toggle_node_bypass,
-        |app, state, instance_id| {
-            let Some(target) = id(instance_id) else {
-                return;
-            };
-            if let Some(bypassed) = report(&app, state.toggle_bypass(target)) {
-                show_bypass(&app, instance_id, bypassed);
-            }
-        }
-    );
-    on!(app, state, on_toggle_split_ab, |app, state, split| {
-        let Some(target) = id(split) else { return };
-        if let Some(select_a) = report(&app, state.toggle_split_ab(target)) {
-            update_node(&app, split, |n| n.ab_select_a = select_a);
-        }
-    });
-    on!(
-        app,
-        state,
-        on_set_split_mix_ratio,
-        |app, state, split, ratio| {
-            let Some(target) = id(split) else { return };
-            if let Some(ratio) = report(&app, state.set_split_mix(target, ratio)) {
-                update_node(&app, split, |n| n.mix_ratio = ratio);
-            }
-        }
-    );
-    on!(app, state, on_set_split_pan, |app, state, split, a, b| {
-        let Some(target) = id(split) else { return };
-        // Panned hard to opposite sides, a final Mix is drawn as an L/R split
-        let hard = |pan: [f32; 2]| pan[0].abs() == 1.0 && pan[1] == -pan[0];
-        let was_hard = node(&app, split).is_some_and(|n| hard([n.pan_a, n.pan_b]));
-        if let Some((pan, rebuilt)) = report(&app, state.set_split_pan(target, [a, b])) {
-            if rebuilt || hard(pan) != was_hard {
-                // The split now outputs mono or stereo: redraw the lines
-                refresh_chain(&app, state);
-            } else {
-                update_node(&app, split, |n| [n.pan_a, n.pan_b] = pan);
-            }
-        }
-    });
-    on!(app, state, on_refresh_models, |app, state| {
-        let uri = id(app.get_selected_instance_id()).and_then(|i| match state.chain().find(i) {
-            Some(ChainNode::Plugin { uri, .. }) => Some(uri.clone()),
-            _ => None,
-        });
-        let current = app.get_selected_file();
-        let packs = uri
-            .map(|uri| state.list_packs(&uri))
-            .unwrap_or_default()
-            .into_iter()
-            .map(|pack| {
-                let presets = match pack.files.len() {
-                    1 => "1 preset".to_string(),
-                    n => format!("{n} presets"),
-                };
-                let subtitle = match &pack.creator {
-                    Some(creator) => format!("by @{creator} · {presets}"),
-                    None => presets,
-                };
-                let current = pack.files.iter().any(|f| *f == current.as_str());
-                // A tone loads its first preset; the others are in the editor
-                let file = pack.files.first().map_or("", String::as_str);
-                pack_choice(
-                    &pack,
-                    file,
-                    pack.title.as_str().into(),
-                    subtitle.into(),
-                    current,
-                )
-            })
-            .collect();
-        show_model_choices(&app, state, packs);
-    });
-    on!(app, state, on_refresh_slot_files, |app, state, param| {
-        let Some(instance_id) = id(app.get_selected_instance_id()) else {
-            return;
-        };
-        let chain = state.chain();
-        let Some(ChainNode::Plugin { uri, .. }) = chain.find(instance_id) else {
-            return;
-        };
-        let current = chain
-            .param_files
-            .get(&instance_id)
-            .and_then(|f| f.get(param.as_str()))
-            .cloned()
-            .unwrap_or_default();
-        // One choice per file: a slot loads a file, not a tone
-        let choices = state
-            .list_param_packs(uri, &param)
-            .into_iter()
-            .flat_map(|pack| {
-                pack.files
-                    .iter()
-                    .zip(pack.preset_labels())
-                    .map(|(file, label)| {
-                        let subtitle = pack.title.as_str().into();
-                        pack_choice(&pack, file, label.into(), subtitle, *file == current)
-                    })
-                    .collect::<Vec<_>>()
-            })
-            .collect();
-        show_model_choices(&app, state, choices);
-    });
-    on!(
-        app,
-        state,
-        on_set_param_file,
-        |app, state, instance_id, param, file| {
-            let Some(target) = id(instance_id) else {
-                return;
-            };
-            let file = (!file.is_empty()).then(|| file.to_string());
-            if report(&app, state.set_param_file(target, &param, file)).is_some() {
-                refresh_chain(&app, state);
-            }
-        }
-    );
-    on!(
-        app,
-        state,
-        on_apply_factory_preset,
-        |app, state, instance_id, preset| {
-            let (Some(target), Ok(preset)) = (id(instance_id), usize::try_from(preset)) else {
-                return;
-            };
-            if report(&app, state.apply_factory_preset(target, preset)).is_some() {
-                refresh_chain(&app, state);
-            }
-        }
-    );
-    on!(app, state, on_set_model, |app, state, instance_id, file| {
-        let Some(target) = id(instance_id) else {
-            return;
-        };
-        let file = (!file.is_empty()).then(|| file.to_string());
-        if report(&app, state.set_plugin_file(target, file)).is_some() {
-            refresh_chain(&app, state);
-            warn_if_loaded(&app);
-        }
-    });
+    app.set_dsp_cores(state.dsp_cores() as i32);
+    app.set_dsp_max_cores(pedalboard::audio::dsp_pool::default_workers() as i32 + 1);
+    let st = state.clone();
+    app.on_dsp_cores_changed(move |cores| st.set_dsp_cores(cores.max(0) as usize));
+}
+
+/// Power off and restart on the OS image, quit elsewhere
+fn setup_power(app: &App) {
     let power_request = std::env::var_os(POWER_REQUEST).map(std::path::PathBuf::from);
     app.global::<Features>().set_power(power_request.is_some());
     let weak = app.as_weak();
@@ -1134,199 +375,35 @@ fn setup_callbacks(app: &App, state: &Arc<AppState>) {
             let _ = slint::quit_event_loop();
         });
     });
+    // The computer's power button (OS image only): Power off, as from the
+    // menu. The first press wins; the others come while switching off.
+    if app.global::<Features>().get_power() {
+        let weak = app.as_weak();
+        let buttons = pedalboard::power_button::watch(move || {
+            let weak = weak.clone();
+            let _ = slint::invoke_from_event_loop(move || {
+                let Some(app) = weak.upgrade() else { return };
+                if app.get_power_dialog() && app.get_power_action() == "poweroff" {
+                    return;
+                }
+                info!("Power button pressed");
+                app.set_power_action("poweroff".into());
+                app.set_power_dialog(true);
+                app.invoke_power("poweroff".into());
+            });
+        });
+        info!(buttons, "Power buttons watched");
+    }
     // Without the OS image: quit from the menu; quitting saves the session
     app.on_quit_app(|| {
         info!("Quitting from the menu");
         let _ = slint::quit_event_loop();
     });
-    on!(app, state, on_t3k_add_model, |app, state, uri, file| {
-        let added = state.add_plugin(&uri).and_then(|id| {
-            state.set_plugin_file(id, Some(file.to_string()))?;
-            Ok(id)
-        });
-        if let Some(id) = report(&app, added) {
-            app.set_selected_instance_id(id as i32);
-            refresh_chain(&app, state);
-            warn_if_loaded(&app);
-        }
-    });
-    plugin_view::setup(app, state);
-    on!(app, state, on_select_node, |app, state, instance_id| {
-        app.set_selected_instance_id(instance_id);
-        refresh_editor(&app, state, &state.chain());
-    });
-    on!(
-        app,
-        state,
-        on_set_parameter,
-        |app, state, instance_id, index, value| {
-            let (Some(target), Ok(index)) = (id(instance_id), usize::try_from(index)) else {
-                return;
-            };
-            let Some(applied) = report(&app, state.set_parameter(target, index, value)) else {
-                return;
-            };
-            #[cfg(feature = "remote")]
-            remote_ui::touched(instance_id, index as i32);
-            // Keep the editor model in sync (the value may have been clamped).
-            // The row is updated in place so the control being dragged stays.
-            if app.get_selected_instance_id() == instance_id {
-                let params = app.get_selected_parameters();
-                // Rows are in the arranged order
-                let row = params.iter().position(|p| p.index as usize == index);
-                if let Some((row, mut param)) = row.and_then(|r| Some((r, params.row_data(r)?))) {
-                    if param.value != applied {
-                        param.value = applied;
-                        params.set_row_data(row, param);
-                    }
-                }
-                plugin_view::refresh(&app, state);
-            }
-        }
-    );
-    // Arrange (pedalboard::state::param_layout): every instance of the plugin
-    on!(
-        app,
-        state,
-        on_arrange_parameter,
-        |app, state, instance_id, index, places| {
-            arrange(&app, state, instance_id, |view, layout| {
-                let shown: Vec<&str> = view.parameters.iter().map(|p| p.symbol.as_str()).collect();
-                layout.moved(&shown, &param_symbol(view, index), places)
-            });
-        }
-    );
-    on!(
-        app,
-        state,
-        on_toggle_parameter_strip,
-        |app, state, instance_id, index| {
-            arrange(&app, state, instance_id, |view, layout| {
-                layout.toggled(&param_symbol(view, index))
-            });
-        }
-    );
-    on!(
-        app,
-        state,
-        on_reset_parameter_layout,
-        |app, state, instance_id| {
-            arrange(&app, state, instance_id, |_, _| Layout::default());
-        }
-    );
-    on!(app, state, on_set_stereo_mode, |app, state, stereo| {
-        state.set_stereo_mode(stereo);
-        // Lines are drawn single or double after the signal
-        refresh_chain(&app, state);
-    });
+}
 
-    // === Presets ===
-    on!(app, state, on_save_preset, |app, state, name| {
-        let name = name.trim();
-        let name = if name.is_empty() { "Untitled" } else { name };
-        if report(&app, state.save_preset(name.to_string())).is_some() {
-            show_status(&app, format!("Preset \"{}\" saved", name).into());
-            refresh_presets(&app, state);
-        }
-    });
-    on!(app, state, on_update_preset, |app, state| {
-        if report(&app, state.update_preset()).is_some() {
-            show_status(
-                &app,
-                format!("Preset \"{}\" saved", state.current_preset_name()).into(),
-            );
-            refresh_presets(&app, state);
-        }
-    });
-    on!(app, state, on_load_preset, |app, state, preset_id| {
-        load_preset(&app, state, &preset_id);
-    });
-    on!(app, state, on_delete_preset, |app, state, preset_id| {
-        report(&app, state.delete_preset(&preset_id));
-        refresh_presets(&app, state);
-        refresh_scenes(&app, state);
-    });
-
-    // === Scenes ===
-    on!(app, state, on_create_scene, |app, state, name| {
-        let name = name.trim();
-        let name = if name.is_empty() { "Untitled" } else { name };
-        if let Some(scene_id) = report(&app, state.create_scene(name.to_string())) {
-            report(&app, state.load_scene(&scene_id));
-        }
-        refresh_scenes(&app, state);
-    });
-    on!(app, state, on_load_scene, |app, state, scene_id| {
-        report(&app, state.load_scene(&scene_id));
-        refresh_scenes(&app, state);
-    });
-    on!(app, state, on_delete_scene, |app, state, scene_id| {
-        report(&app, state.delete_scene(&scene_id));
-        refresh_scenes(&app, state);
-    });
-    on!(
-        app,
-        state,
-        on_scene_slot_assign,
-        |app, state, slot, preset_id| {
-            report(
-                &app,
-                state.set_current_scene_slot(slot as usize, Some(preset_id.to_string())),
-            );
-            refresh_scenes(&app, state);
-        }
-    );
-    on!(app, state, on_scene_slot_clear, |app, state, slot| {
-        report(&app, state.set_current_scene_slot(slot as usize, None));
-        refresh_scenes(&app, state);
-    });
-    on!(app, state, on_footswitch_pressed, |app, state, slot| {
-        setlist_slot(&app, state, slot as usize);
-    });
-    on!(app, state, on_tap_switch_changed, |app, state, on| {
-        state.set_tap_switch(on);
-        live_ui::refresh(&app, state);
-    });
-
-    // === Looper ===
-    // (controls run at the current tempo: a recording takes it for its bars)
-    let with_looper = |f: fn(&mut pedalboard::audio::Looper)| {
-        let state = state.clone();
-        move || state.looper_control(f)
-    };
-    app.on_looper_record(with_looper(|l| l.record()));
-    app.on_looper_play(with_looper(|l| l.play()));
-    app.on_looper_stop(with_looper(|l| l.stop()));
-    app.on_looper_overdub(with_looper(|l| l.overdub()));
-    app.on_looper_undo(with_looper(|l| l.undo()));
-    app.on_looper_clear(with_looper(|l| l.clear()));
-    let looper = state.looper.clone();
-    app.on_looper_level_changed(move |level| {
-        pedalboard::audio::Looper::control(&looper, |l| l.set_level(level))
-    });
-    on!(
-        app,
-        state,
-        on_looper_settings_changed,
-        |app, state, beats, count_in, quantize, click, click_level, length| {
-            state.set_looper_settings(pedalboard::audio::LooperSettings {
-                beats_per_bar: beats.clamp(0, u8::MAX as i32) as u8,
-                count_in,
-                quantize,
-                click,
-                click_level,
-                length_bars: length.clamp(0, u8::MAX as i32) as u8,
-            });
-            show_looper_settings(&app, state);
-        }
-    );
-
-    // === Tuner ===
-    let tuner = state.tuner.clone();
-    app.on_tuner_mute_toggled(move |enabled| tuner.locked().set_mute(enabled));
-    let tuner = state.tuner.clone();
-    app.on_tuner_reference_pitch_changed(move |hz| tuner.locked().set_reference_pitch(hz));
-
+/// What the .slint side asks Rust for: text edits, value formats and
+/// encoder steps
+fn setup_globals(app: &App) {
     let edit = |(text, cursor): (String, usize)| TextEdit {
         text: text.into(),
         cursor: cursor as i32,
@@ -1336,411 +413,21 @@ fn setup_callbacks(app: &App, state: &Arc<AppState>) {
         edit(text_edit::replace(&text, start, end, &insert))
     });
     editing.on_erase(move |text, start, end| edit(text_edit::erase(&text, start, end)));
-
-    // Folders of the model lists (pedalboard::ui::folders)
-    let locations = |choices: &ModelRc<ModelChoice>| -> Vec<SharedString> {
-        choices.iter().map(|c| c.location).collect()
-    };
-    app.global::<ChoiceSearch>()
-        .on_browse(move |choices, folder| {
-            let all: Vec<ModelChoice> = choices.iter().collect();
-            let level = folders::level(&locations(&choices), &folder);
-            let entries = level.folders.into_iter().map(|(name, count)| ModelChoice {
-                file: folders::join(&folder, &name).into(),
-                title: name.into(),
-                subtitle: match count {
-                    1 => "1 item".into(),
-                    n => format!("{n} items").into(),
-                },
-                folder: true,
-                ..Default::default()
-            });
-            model(
-                entries
-                    .chain(level.items.into_iter().map(|i| all[i].clone()))
-                    .collect(),
-            )
-        });
-    app.global::<ChoiceSearch>()
-        .on_enter(move |choices, folder| folders::enter(&locations(&choices), &folder).into());
-    app.global::<ChoiceSearch>()
-        .on_up(move |choices, folder| folders::up(&locations(&choices), &folder).into());
-    // Where a list opens: at its current choice
-    app.global::<ChoiceSearch>().on_start(move |choices| {
-        let locations = locations(&choices);
-        let start = choices
-            .iter()
-            .find(|c| c.current)
-            .map(|c| c.location)
-            .unwrap_or_default();
-        folders::enter(&locations, &start).into()
-    });
     app.global::<ParamFormat>()
         .on_format(|value, kind, unit| param_format::format(value, &kind, &unit).into());
     app.global::<Encoder>().on_step(|p, steps| {
         let options: Vec<f32> = p.option_values.iter().collect();
         encoder::step(&p.kind, p.min, p.max, p.value, &options, steps)
     });
-    app.global::<ChoiceSearch>().on_filter(|choices, query| {
-        model(
-            choices
-                .iter()
-                .filter(|c| {
-                    search::matches(
-                        &search::fold(&format!("{} {}", c.title, c.subtitle)),
-                        &query,
-                    )
-                })
-                .collect(),
-        )
-    });
 }
 
-/// Load a preset of the preset list
-pub(crate) fn load_preset(app: &App, state: &AppState, preset_id: &str) {
-    if report(app, state.load_preset(preset_id)).is_some() {
-        app.set_selected_instance_id(-1);
-        refresh_chain(app, state);
-        refresh_presets(app, state);
-    }
-}
-
-/// Load the preset of slot `slot` of the current setlist
-pub(crate) fn setlist_slot(app: &App, state: &AppState, slot: usize) {
-    if state.current_scene_id().is_none() {
-        show_status(app, "No setlist loaded".into());
-        return;
-    }
-    match report(app, state.switch_to_scene_slot(slot)) {
-        Some(true) => {
-            app.set_selected_instance_id(-1);
-            refresh_chain(app, state);
-            refresh_presets(app, state);
-            refresh_scenes(app, state);
-        }
-        Some(false) => show_status(app, format!("Slot {} is empty", slot + 1).into()),
-        None => {}
-    }
-}
-
-/// Show the count-in, quantization, click and length settings of the looper
-fn show_looper_settings(app: &App, state: &AppState) {
-    let settings = state.looper_settings();
-    app.set_looper_beats_per_bar(settings.beats_per_bar as i32);
-    app.set_looper_count_in(settings.count_in);
-    app.set_looper_quantize(settings.quantize);
-    app.set_looper_click(settings.click);
-    app.set_looper_click_level(settings.click_level);
-    app.set_looper_length_bars(settings.length_bars as i32);
-}
-
-/// A client of the web remote has its tuner open
-fn remote_tuner() -> bool {
-    #[cfg(feature = "remote")]
-    return remote_ui::tuner_wanted();
-    #[cfg(not(feature = "remote"))]
-    false
-}
-
-/// Periodic UI updates: looper, tuner, audio errors, status timeout
-fn start_poll_timer(
-    app: &App,
-    state: &Arc<AppState>,
-    engine: Option<&AudioEngine>,
-) -> slint::Timer {
-    let weak = app.as_weak();
-    let state = state.clone();
-    let tuner_rx = engine.map(|e| e.tuner_receiver());
-    let levels = engine.map(|e| e.levels());
-    let mut meters = views::MeterView::default();
-    let mut save_failed = false;
-    let status_age = Rc::new(Cell::new(0.0f32));
-    let last_status = Cell::new(0u32);
-    let last_pitch = Cell::new(std::time::Instant::now());
-    let tuner_shown = Cell::new(state.tuner.locked().is_active());
-
-    let timer = slint::Timer::default();
-    timer.start(
-        slint::TimerMode::Repeated,
-        Duration::from_millis(POLL_MS),
-        move || {
-            let Some(app) = weak.upgrade() else { return };
-
-            // Logged once per failure, not at every poll
-            match state.autosave() {
-                Ok(()) => save_failed = false,
-                Err(e) if !save_failed => {
-                    save_failed = true;
-                    error!(error = format_args!("{e:#}"), "Session not saved");
-                }
-                Err(_) => {}
-            }
-
-            looper_ui::poll(&app, &state);
-
-            // Tuner: only analyse audio while the tuner page is shown
-            // (locked only on a change: the audio thread skips the tuner, and
-            // its mute, for a cycle when the lock is taken)
-            let tuner_visible = app.get_current_view() == View::Tuner || remote_tuner();
-            if tuner_shown.replace(tuner_visible) != tuner_visible {
-                state.tuner.locked().set_active(tuner_visible);
-            }
-            if let Some(rx) = &tuner_rx {
-                if let Some(result) = rx.try_iter().last() {
-                    last_pitch.set(std::time::Instant::now());
-                    app.set_tuner_frequency(result.frequency);
-                    app.set_tuner_note(result.note_name.into());
-                    app.set_tuner_octave(result.octave);
-                    app.set_tuner_cents(result.cents);
-                    app.set_tuner_is_tuned(result.is_tuned);
-                } else if last_pitch.get().elapsed() > TUNER_HOLD {
-                    // The string has died out: back to "Play a string"
-                    app.set_tuner_frequency(0.0);
-                }
-            }
-
-            // Level meters (rack)
-            if let Some(levels) = &levels {
-                let shown = meters.lit();
-                meters.update(levels.take(), POLL_MS as f32 / 1000.0);
-                if meters.lit() != shown {
-                    app.set_levels(Levels {
-                        input: meters.bars[0],
-                        left: meters.bars[1],
-                        right: meters.bars[2],
-                        clip_in: meters.clip_in,
-                        clip_out: meters.clip_out,
-                    });
-                }
-            }
-
-            // Tuner and meters to the web remote, when it runs
-            #[cfg(feature = "remote")]
-            remote_ui::poll(&app, &meters);
-
-            // Errors from the chain builder
-            if let Some(message) = state.poll_audio_error() {
-                show_chain_error(&app, message);
-            }
-
-            // Plugins the guard switched off (too much CPU, invalid output)
-            for (instance_id, trip) in GuardBoard::global().take() {
-                show_switched_off(&app, &state, instance_id, trip);
-            }
-
-            // Hide the status message after a while
-            let shown = STATUS_SHOWN.with(Cell::get);
-            if shown != last_status.get() {
-                last_status.set(shown);
-                status_age.set(0.0);
-            } else if !app.get_status_message().is_empty() {
-                status_age.set(status_age.get() + POLL_MS as f32 / 1000.0);
-                let limit = if app.get_status_action().is_empty() {
-                    STATUS_SECONDS
-                } else {
-                    STATUS_ACTION_SECONDS
-                };
-                if status_age.get() > limit {
-                    app.set_status_message(SharedString::new());
-                }
-            }
-        },
-    );
-    timer
-}
-
-/// A plugin the audio thread switched off (`plugins::guard`): bypassed in
-/// the chain too, so the user sees it and can switch it back on
-fn show_switched_off(app: &App, state: &AppState, instance_id: usize, trip: Trip) {
-    let name = {
-        let chain = state.chain();
-        match chain.find(instance_id) {
-            Some(ChainNode::Plugin { uri, .. }) => block_name(state, &chain, instance_id, uri),
-            // Gone from the chain since
-            _ => return,
-        }
-    };
-    warn!(block = %name, reason = trip.reason(), "Plugin switched off by the guard");
-    // Already bypassed by the user (a tail still playing): nothing to tell
-    if state.set_block_enabled(instance_id, false).unwrap_or(false) {
-        show_bypass(app, instance_id as i32, true);
-        show_status(
-            app,
-            format!("{name} was switched off: {}", trip.reason()).into(),
-        );
-    }
-}
-
-/// After adding an effect: warn when the board was already busy, since the
-/// new block only adds to the load
-fn warn_if_loaded(app: &App) {
-    let resources = app.get_resources();
-    if resources.dsp_load >= monitor::DSP_WARNING || resources.level >= Level::Critical as i32 {
-        show_status(
-            app,
-            format!(
-                "Load was already high ({:.0}% DSP): watch the monitor for dropouts",
-                resources.dsp_load.max(0.0) * 100.0
-            )
-            .into(),
-        );
-    }
-}
-
-fn throttling_text(throttling: monitor::Throttling) -> &'static str {
-    if throttling.under_voltage {
-        "Under-voltage"
-    } else if throttling.throttled {
-        "Throttled"
-    } else if throttling.frequency_capped {
-        "Freq. capped"
-    } else if throttling.soft_temperature_limit {
-        "Temp. limit"
-    } else {
-        "OK"
-    }
-}
-
-/// Resource monitor: DSP load, xruns and board health, once per second
-fn start_monitor_timer(app: &App, engine: Option<Rc<AudioEngine>>) -> slint::Timer {
-    let weak = app.as_weak();
-    let mut system = SystemMonitor::new();
-    let meter = engine.as_ref().map(|e| e.meter());
-    let mut last_xruns = 0u32;
-    let mut last_level = Level::Ok;
-    // Selected block, its time spent and when it was read
-    let mut last_block: Option<(i32, u64, std::time::Instant)> = None;
-
-    let timer = slint::Timer::default();
-    timer.start(
-        slint::TimerMode::Repeated,
-        Duration::from_millis(MONITOR_MS),
-        move || {
-            let Some(app) = weak.upgrade() else { return };
-            let stats = system.sample();
-            let dsp = meter.as_ref().map(|m| m.take());
-            let xruns = dsp.map_or(0, |d| d.xruns);
-            let new_xruns = xruns.saturating_sub(last_xruns);
-            last_xruns = xruns;
-            let (level, message) = monitor::assess(dsp.as_ref(), new_xruns, &stats);
-
-            // Share of a core the selected block uses
-            let selected = app.get_selected_instance_id();
-            let now = std::time::Instant::now();
-            let spent = id(selected).and_then(|i| monitor::BlockMeter::global().spent(i));
-            let load = match (last_block, spent) {
-                (Some((last, before, then)), Some(after)) if last == selected => {
-                    monitor::block_load(before, after, now - then)
-                }
-                _ => -1.0,
-            };
-            app.set_selected_cpu(load);
-            let rate = engine.as_ref().map_or(48_000.0, |e| e.sample_rate());
-            let block_latency = id(selected)
-                .and_then(|i| pedalboard::audio::latency::BlockLatency::global().get(i))
-                .map_or(0.0, |frames| frames_to_ms(frames as usize, rate));
-            app.set_selected_latency_ms(block_latency);
-            last_block = spent.map(|s| (selected, s, now));
-
-            if level > last_level {
-                warn!(%message, "Resources running low");
-                if level == Level::Critical {
-                    show_status(&app, message.clone().into());
-                }
-            }
-            last_level = level;
-
-            let known = |value: Option<f32>| value.unwrap_or(-1.0);
-            let running = dsp.filter(|d| d.cycles > 0);
-            app.set_resources(ResourceStatus {
-                dsp_load: running.map_or(-1.0, |d| d.average),
-                dsp_peak: running.map_or(-1.0, |d| d.peak),
-                dsp_cores: pedalboard::plugins::chain::take_peak_cores() as i32,
-                jack_load: engine.as_ref().map_or(-1.0, |e| e.jack_load()),
-                cpu: known(stats.cpu),
-                cpu_max_core: known(stats.cpu_max_core),
-                temperature: known(stats.temperature),
-                memory_used_mb: stats.memory_used_mb.unwrap_or(0) as i32,
-                memory_total_mb: stats.memory_total_mb.unwrap_or(0) as i32,
-                xruns: xruns as i32,
-                latency_ms: engine.as_ref().map_or(-1.0, |e| {
-                    // Before JACK has a path to report: one period
-                    let frames = e.round_trip_latency().unwrap_or(e.buffer_size() as u32);
-                    frames_to_ms(frames as usize, e.sample_rate())
-                }),
-                effects_latency_ms: engine.as_ref().map_or(0.0, |e| {
-                    frames_to_ms(e.effects_latency() as usize, e.sample_rate())
-                }),
-                buffer_info: engine
-                    .as_ref()
-                    .map(|e| format!("{} @ {:.1} kHz", e.buffer_size(), e.sample_rate() / 1000.0))
-                    .unwrap_or_default()
-                    .into(),
-                throttling: stats
-                    .throttling
-                    .map(throttling_text)
-                    .unwrap_or_default()
-                    .into(),
-                level: level as i32,
-                message: message.into(),
-            });
-        },
-    );
-    timer
-}
-
-/// Watch the JACK server: report when it stops and, under a supervisor
-/// (`PEDALBOARD_EXIT_ON_AUDIO_CHANGE`), quit so the app restarts on a new one
-fn start_audio_watch(app: &App, engine: Option<Rc<AudioEngine>>) -> slint::Timer {
-    let weak = app.as_weak();
-    let restart = std::env::var_os(EXIT_ON_AUDIO_CHANGE).is_some();
-    let reported = Cell::new(false);
-
-    let timer = slint::Timer::default();
-    timer.start(
-        slint::TimerMode::Repeated,
-        Duration::from_millis(AUDIO_WATCH_MS),
-        move || {
-            let Some(app) = weak.upgrade() else { return };
-            match &engine {
-                Some(engine) if engine.stopped() && !reported.get() => {
-                    reported.set(true);
-                    app.set_audio_running(false);
-                    if restart {
-                        info!("JACK server stopped: quitting to start again with it");
-                        let _ = slint::quit_event_loop();
-                    } else {
-                        warn!("JACK server stopped");
-                        show_status(&app, "Audio stopped: the JACK server shut down".into());
-                    }
-                }
-                None if restart && jack_client::server_running() => {
-                    info!("JACK server started: quitting to start again with audio");
-                    let _ = slint::quit_event_loop();
-                }
-                _ => {}
-            }
-        },
-    );
-    timer
-}
-
-/// Writes the supervisor's alive file again whenever it was removed
-fn start_alive_timer() -> Option<slint::Timer> {
-    let path = std::path::PathBuf::from(std::env::var_os(ALIVE_FILE)?);
-    let timer = slint::Timer::default();
-    timer.start(
-        slint::TimerMode::Repeated,
-        Duration::from_secs(1),
-        move || {
-            if !path.exists() {
-                if let Err(e) = std::fs::write(&path, b"") {
-                    warn!(path = %path.display(), error = %e, "Alive file not written");
-                }
-            }
-        },
-    );
-    Some(timer)
+/// Settings → Audio interface: the input level and its label
+fn show_interface_input(app: &App, state: &AppState) {
+    use pedalboard::plugins::interface_level::{label, DEFAULT};
+    let level = state.interface_input_level();
+    app.set_interface_input_set(level.is_some());
+    app.set_interface_input_dbu(level.unwrap_or(DEFAULT));
+    app.set_interface_input_label(label(level).into());
 }
 
 /// Logs to the terminal on a desktop; on the OS image, stdout goes to
@@ -1779,32 +466,103 @@ fn install_panic_hook() {
     }));
 }
 
-/// Whether the UI runs without a screen, streamed to the web remote (see
-/// pedalboard::remote::display). Without the remote set up, the app runs
-/// on the display as it always did.
-fn headless_mode() -> bool {
+/// Where the UI goes: on the display, or headless (drawn in memory and
+/// streamed to the web remote's Editor, see pedalboard::remote::display)
+#[derive(Default)]
+#[cfg_attr(not(all(feature = "remote", feature = "headless")), allow(dead_code))]
+struct Display {
+    headless: bool,
+    /// Drawn straight on the display (the OS image): a display that
+    /// cannot be opened makes the app run headless
+    kms: bool,
+    /// Watch for a display plugged in later
+    watch: bool,
+    /// The connectors that could not be opened (`display::FAILED_ENV`)
+    failed: Option<Vec<String>>,
+}
+
+fn choose_display() -> Display {
+    let kms = std::env::var("SLINT_BACKEND").is_ok_and(|b| b.starts_with("linuxkms"));
     #[cfg(all(feature = "remote", feature = "headless"))]
     {
         use pedalboard::remote::display;
         let mode = display::Mode::from_env();
-        let kms = std::env::var("SLINT_BACKEND").is_ok_and(|b| b.starts_with("linuxkms"));
-        let remote_on = || {
-            pedalboard::remote::auth::PasswordStore::open(&pedalboard::state::data_dir()).is_set()
-        };
-        // The password is only looked at when it matters
-        let remote_on = mode == display::Mode::Auto && kms && remote_on();
-        let decision = display::decide(mode, kms, remote_on, || {
-            display::devices_waiting(display::TOUCH_WAIT)
+        let failed = std::env::var(display::FAILED_ENV)
+            .ok()
+            .map(|v| display::parse_failed(&v));
+        let decision = display::decide(mode, kms, failed.as_deref(), || {
+            display::displays_waiting(display::DRIVER_WAIT)
         });
         if decision.headless {
-            info!(reason = %decision.reason, "No touchscreen: the UI is for the web remote");
-        } else if mode != display::Mode::Auto || remote_on {
+            // Without a remote password, remote_ui says how to reach it
+            info!(reason = %decision.reason, "No display: the UI runs headless, for the web remote");
+        } else if kms {
             info!(reason = %decision.reason, "UI on the display");
         }
-        decision.headless
+        Display {
+            headless: decision.headless,
+            kms,
+            watch: decision.watch,
+            failed,
+        }
     }
     #[cfg(not(all(feature = "remote", feature = "headless")))]
-    false
+    Display {
+        kms,
+        ..Display::default()
+    }
+}
+
+/// The display could not be opened, or failed while the UI ran: start
+/// again headless (in place: the same process), so the pedal never stops
+/// because it cannot draw. Returns only if that fails, or for an error
+/// that is not the display's.
+fn display_failed(display: &Display, e: slint::PlatformError) -> anyhow::Error {
+    #[cfg(all(feature = "remote", feature = "headless"))]
+    if display.kms && !display.headless {
+        use pedalboard::remote::display;
+        let found = display::connected_displays(std::path::Path::new("/sys/class/drm"));
+        warn!(
+            error = %e,
+            displays = %found.join(", "),
+            "The display cannot be opened: running headless until one is plugged in"
+        );
+        start_again(Some((display::FAILED_ENV, found.join(","))));
+    }
+    #[cfg(not(all(feature = "remote", feature = "headless")))]
+    let _ = display;
+    anyhow::anyhow!("{e}")
+}
+
+/// Set by the display watch: start again, now that a display is there
+static DISPLAY_PLUGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Headless because of no display (or one that failed), while the user
+/// wants the screen: read the connectors now and then, off the UI thread,
+/// and start again on the display once one is plugged in
+#[cfg(all(feature = "remote", feature = "headless"))]
+fn watch_displays(app: &App, display: &Display) {
+    use pedalboard::remote::display;
+    if !display.watch {
+        return;
+    }
+    let weak = app.as_weak();
+    let failed = display.failed.clone();
+    spawn("display-watch", move || {
+        let drm = std::path::Path::new("/sys/class/drm");
+        let mut hotplug = display::Hotplug::new(display::connected_displays(drm), failed);
+        loop {
+            std::thread::sleep(display::HOTPLUG_POLL);
+            if let Some(found) = hotplug.poll(display::connected_displays(drm)) {
+                info!(displays = %found.join(", "), "Display plugged in: starting again on it");
+                DISPLAY_PLUGGED.store(true, std::sync::atomic::Ordering::Relaxed);
+                ui(&weak, |_| {
+                    let _ = slint::quit_event_loop();
+                });
+                return;
+            }
+        }
+    });
 }
 
 /// `pedalboard remote-setup <pedalboard.txt> <data dir> <connections dir>
@@ -1841,11 +599,23 @@ fn main() -> Result<()> {
     init_logs();
     install_panic_hook();
     info!(version = env!("CARGO_PKG_VERSION"), "OpenRig starting");
+    let display = choose_display();
     #[cfg_attr(
         not(any(feature = "headless", feature = "remote")),
         allow(unused_variables)
     )]
-    let headless = headless_mode();
+    let headless = display.headless;
+    // The window first, before the audio: a display that cannot be opened
+    // makes the app start again headless, with no sound to cut
+    #[cfg(feature = "headless")]
+    if headless {
+        headless::install().map_err(|e| anyhow::anyhow!("Headless UI: {e}"))?;
+    }
+    let app = App::new().map_err(|e| display_failed(&display, e))?;
+    if display.kms || display.headless {
+        let config = pedalboard::system_config::SystemConfig::load();
+        zoom::set(&app, config.display_zoom.unwrap_or(100));
+    }
 
     // A restore staged before the last quit is swapped in before anything
     // reads the data directory
@@ -1856,6 +626,9 @@ fn main() -> Result<()> {
             None
         }
     };
+    // Copies of plugin-made files no saved state names any more: before
+    // any plugin runs or any state is loaded
+    pedalboard::plugins::lv2_state_dir::remove_unused(&pedalboard::state::data_dir());
 
     let state = Arc::new(AppState::new()?);
     let demo = state.lv2_host.is_demo();
@@ -1874,6 +647,7 @@ fn main() -> Result<()> {
         state.lv2_host.clone(),
         state.tuner.clone(),
         state.looper.clone(),
+        state.metronome.clone(),
     ) {
         Ok(engine) => {
             info!(
@@ -1902,36 +676,13 @@ fn main() -> Result<()> {
         ),
     }
     state.apply_dsp_cores();
+    state.apply_interface_input_level();
 
-    #[cfg(feature = "headless")]
-    if headless {
-        headless::install().map_err(|e| anyhow::anyhow!("Headless UI: {e}"))?;
-    }
-    let app = App::new()?;
-    browser_ui::setup(&app);
+    browser_ui::setup(&app, &state);
     browser_ui::set_plugins(&app, &state);
     app.set_audio_running(engine.is_some());
     if engine.is_none() {
         show_status(&app, "Audio disabled: JACK is not running".into());
-    }
-    {
-        let tuner = state.tuner.locked();
-        app.set_tuner_mute_enabled(tuner.is_muted());
-        app.set_tuner_reference_pitch(tuner.reference_pitch());
-    }
-    app.set_looper_level(state.looper.locked().level());
-    show_looper_settings(&app, &state);
-
-    app.global::<Theme>().set_light(state.light_theme());
-    {
-        let st = state.clone();
-        app.on_light_theme_changed(move |on| st.set_light_theme(on));
-    }
-    app.set_dsp_cores(state.dsp_cores() as i32);
-    app.set_dsp_max_cores(pedalboard::audio::dsp_pool::default_workers() as i32 + 1);
-    {
-        let st = state.clone();
-        app.on_dsp_cores_changed(move |cores| st.set_dsp_cores(cores.max(0) as usize));
     }
 
     setup_callbacks(&app, &state);
@@ -1946,6 +697,7 @@ fn main() -> Result<()> {
     catalog_ui::setup(&app, &state);
     live_ui::setup(&app, &state);
     looper_ui::setup(&app, &state);
+    metronome_ui::setup(&app, &state);
     rigs_ui::setup(&app, &state);
     #[cfg(feature = "rigs-online")]
     rigs_online_ui::setup(&app, &state);
@@ -1954,10 +706,13 @@ fn main() -> Result<()> {
     #[cfg(not(feature = "midi"))]
     let network_midi = None;
     midi_ui::setup(&app, &state, network_midi);
+    app.global::<Features>().set_nam(cfg!(feature = "nam"));
     // Drawn in memory for the remote: rounded gradients drawn flat
     app.global::<Features>().set_flat(headless);
     #[cfg(feature = "remote")]
     remote_ui::setup(&app, &state, headless);
+    #[cfg(all(feature = "remote", feature = "headless"))]
+    watch_displays(&app, &display);
     let _routing_meters = routing_ui::setup(&app, &state, engine.as_deref());
     let _block_sound = block_sound::start(&app, &state);
     refresh_all(&app, &state);
@@ -1968,7 +723,7 @@ fn main() -> Result<()> {
 
     // Footswitches and encoder, on the GPIO with the gpio feature
     hardware_ui::setup(&app, &state);
-    system_ui::setup(&app);
+    system_ui::setup(&app, &state);
     strip_ui::setup(&app);
     backup_ui::setup(&app, &state);
     drives_ui::setup(&app);
@@ -1976,7 +731,9 @@ fn main() -> Result<()> {
         backup_ui::restored(&app, manifest);
     }
 
-    app.run()?;
+    // The display can also fail once the UI runs (e.g. presenting a
+    // picture is refused): the same way out, once the session is saved
+    let ran = app.run();
 
     if let Err(e) = state.save_session() {
         error!(error = format_args!("{e:#}"), "Session not saved");
@@ -1985,29 +742,32 @@ fn main() -> Result<()> {
     drop(_monitor);
     drop(_audio_watch);
     drop(engine);
-    // Under the OS image's supervisor, quitting is enough
-    if RESTART.load(std::sync::atomic::Ordering::Relaxed)
-        && std::env::var_os(EXIT_ON_AUDIO_CHANGE).is_none()
+    if let Err(e) = ran {
+        return Err(display_failed(&display, e));
+    }
+    // Under the OS image's supervisor, quitting is enough, except for a
+    // display plugged in: the same process goes on, keeping what it knows
+    // of a display that failed (`display::FAILED_ENV`)
+    if DISPLAY_PLUGGED.load(std::sync::atomic::Ordering::Relaxed)
+        || (RESTART.load(std::sync::atomic::Ordering::Relaxed)
+            && std::env::var_os(EXIT_ON_AUDIO_CHANGE).is_none())
     {
-        start_again();
+        start_again(None);
     }
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
+    #[cfg(any(feature = "update", feature = "store"))]
     #[test]
-    fn chain_errors_follow_the_pinned_toast() {
-        use super::with_chain_errors;
-        let added = "Preset \"Lead\" added, 1 item missing";
-        assert_eq!(with_chain_errors(added, &[]), added);
-        assert_eq!(
-            with_chain_errors(added, &["Amp: no model".into()]),
-            format!("{added}. Not loaded: Amp: no model")
-        );
-        assert_eq!(
-            with_chain_errors(added, &["Amp: no model".into(), "Cab: no IR".into()]),
-            format!("{added}. 2 blocks not loaded: Amp: no model")
-        );
+    fn progress_is_told_once_per_step() {
+        let mut steps = super::Steps::default();
+        assert_eq!(steps.next(0, 1000, 100), Some(0));
+        assert_eq!(steps.next(5, 1000, 100), None);
+        assert_eq!(steps.next(10, 1000, 100), Some(1));
+        assert_eq!(steps.next(1000, 1000, 95), Some(95));
+        // An unknown total does not divide by zero
+        assert_eq!(steps.next(10, 0, 100), Some(0));
     }
 }

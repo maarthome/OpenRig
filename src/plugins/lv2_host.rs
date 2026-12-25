@@ -1,11 +1,15 @@
 use crate::sync::{MutexExt, RwLockExt};
 use anyhow::Result;
-use std::path::Path;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use tracing::{info, warn};
 
+use super::bundled::{self, Bundled};
 use super::instance::PluginInstance;
-use super::scanner::{PluginInfo, PluginScanner};
+use super::scanner::{PluginInfo, PluginScanner, NOMINAL_SAMPLE_RATE};
+use super::view_infer::{self, PluginView};
 
 /// LV2 host: owns the lilv world, the plugin catalogue, and instantiates plugins.
 /// `rescan` replaces both after a plugin is installed or removed.
@@ -15,8 +19,61 @@ pub struct Lv2Host {
     /// plugins instantiated from their world may still be running, and
     /// lilv frees a plugin's library with its world
     retired: Mutex<Vec<Arc<Catalogue>>>,
+    /// Where the plugins are scanned from
+    sources: Sources,
+    /// Sample rate the controls given in fractions of it (lv2:sampleRate)
+    /// are read at, as f32 bits: the engine's once it runs
+    sample_rate: AtomicU32,
+    /// Where plugin states keep their files: the data directory (paths in
+    /// it are portable, see `lv2_state`)
+    #[cfg_attr(not(feature = "lv2"), allow(dead_code))]
+    data_dir: PathBuf,
+    /// The running instances whose state can be saved
+    #[cfg(feature = "lv2")]
+    states: super::lv2_state::Registry,
+}
+
+/// A block's saved plugin state, as the UI side gets it back
+#[derive(Debug, Clone, PartialEq)]
+pub struct SavedState {
+    /// The plugin of the instance it was saved from
+    pub uri: String,
+    /// Spec generation the instance was built for
+    pub generation: u64,
+    /// The state (Turtle); None: the plugin keeps nothing
+    pub state: Option<String>,
+}
+
+/// Set by the OS launcher when no update (system or app) is on trial: the
+/// app running stays, and the store copies its bundled plugins supersede
+/// can go (`bundled::remove_superseded`)
+const UPDATE_SETTLED: &str = "PEDALBOARD_UPDATE_SETTLED";
+
+fn update_settled() -> bool {
+    std::env::var_os(UPDATE_SETTLED).is_some_and(|v| v == "1")
+}
+
+/// Where a scan looks for LV2 bundles
+#[derive(Debug, Clone, Default)]
+struct Sources {
     /// LV2 path scanned instead of the default one (`LV2_PATH`), for tests
     path: Option<String>,
+    /// The LV2 folder of the data directory (store installs, copies by
+    /// hand): loaded even when the LV2 path does not list it
+    data: Option<PathBuf>,
+    /// The plugins shipped with the app (see `bundled`)
+    bundled: Vec<Bundled>,
+}
+
+impl Sources {
+    /// The app's: `LV2_PATH`, the data folder, the bundled plugins
+    fn app() -> Self {
+        Self {
+            path: None,
+            data: Some(crate::state::data_dir().join("lv2")),
+            bundled: bundled::installed(),
+        }
+    }
 }
 
 /// The plugins found by one scan, and the lilv world they come from
@@ -24,6 +81,9 @@ pub struct Catalogue {
     scanner: PluginScanner,
     #[cfg(feature = "lv2")]
     world: Option<lilv::World>,
+    /// The view of each plugin, read from its ports the first time it is
+    /// asked for: a rescan starts afresh
+    views: Mutex<HashMap<String, Option<Arc<PluginView>>>>,
 }
 
 impl std::ops::Deref for Catalogue {
@@ -37,18 +97,11 @@ impl std::ops::Deref for Catalogue {
 impl Catalogue {
     /// Discover installed LV2 plugins. Falls back to the demo catalogue when
     /// none is usable, so the UI still works on a development machine.
-    fn scan(path: Option<&str>) -> Self {
+    fn scan(sources: &Sources, sample_rate: f32) -> Self {
         #[cfg(feature = "lv2")]
         {
-            let world = match path {
-                Some(path) => world_on(path),
-                None => {
-                    let world = lilv::World::with_load_all();
-                    load_data_bundles(&world);
-                    world
-                }
-            };
-            let plugins = discovery::scan(&world);
+            let world = world(sources);
+            let plugins = discovery::scan(&world, sample_rate);
             if !plugins.is_empty() {
                 info!(plugins = plugins.len(), "LV2 host ready");
                 return Self {
@@ -56,6 +109,7 @@ impl Catalogue {
                         plugins.into_iter().chain(super::scanner::builtin_plugins()),
                     ),
                     world: Some(world),
+                    views: Mutex::default(),
                 };
             }
             warn!("No usable LV2 plugin found (check LV2_PATH), using demo plugins");
@@ -63,11 +117,25 @@ impl Catalogue {
 
         #[cfg(not(feature = "lv2"))]
         {
-            let _ = path;
+            let _ = (sources, sample_rate);
             warn!("Built without the `lv2` feature, using demo plugins");
         }
 
         Self::demo()
+    }
+
+    /// The view drawn above the parameters of plugin `uri`
+    pub fn view(&self, uri: &str) -> Option<Arc<PluginView>> {
+        let mut views = self.views.locked();
+        if let Some(view) = views.get(uri) {
+            return view.clone();
+        }
+        let view = self
+            .find_by_uri(uri)
+            .and_then(view_infer::infer)
+            .map(Arc::new);
+        views.insert(uri.to_string(), view.clone());
+        view
     }
 
     fn demo() -> Self {
@@ -75,6 +143,7 @@ impl Catalogue {
             scanner: PluginScanner::demo(),
             #[cfg(feature = "lv2")]
             world: None,
+            views: Mutex::default(),
         }
     }
 }
@@ -82,19 +151,81 @@ impl Catalogue {
 impl Lv2Host {
     pub fn new() -> Result<Self> {
         info!("Initializing LV2 host");
-        Ok(Self::with(Catalogue::scan(None), None))
+        let sources = Sources::app();
+        if !sources.bundled.is_empty() {
+            info!(
+                bundles = sources.bundled.len(),
+                "Plugins bundled with the app"
+            );
+            if let Some(data) = sources.data.as_deref().filter(|_| update_settled()) {
+                bundled::remove_superseded(&sources.bundled, data);
+            }
+        }
+        let host = Self::with(Catalogue::scan(&sources, NOMINAL_SAMPLE_RATE), sources);
+        // Left by a run that did not end cleanly; no instance yet
+        #[cfg(feature = "lv2")]
+        super::lv2_state::clean_scratch(&host.data_dir);
+        Ok(host)
     }
 
     /// Host with the demo catalogue only (no LV2 world)
     pub fn demo() -> Self {
-        Self::with(Catalogue::demo(), None)
+        Self::with(Catalogue::demo(), Sources::default())
     }
 
-    fn with(catalogue: Catalogue, path: Option<String>) -> Self {
+    fn with(catalogue: Catalogue, sources: Sources) -> Self {
+        // The data folder holds the LV2 one; without it (tests), a
+        // temporary folder
+        let data_dir = sources
+            .data
+            .as_deref()
+            .and_then(Path::parent)
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| std::env::temp_dir().join("openrig-lv2-state"));
         Self {
             current: RwLock::new(Arc::new(catalogue)),
             retired: Mutex::new(Vec::new()),
-            path,
+            sources,
+            sample_rate: AtomicU32::new(NOMINAL_SAMPLE_RATE.to_bits()),
+            data_dir,
+            #[cfg(feature = "lv2")]
+            states: super::lv2_state::Registry::default(),
+        }
+    }
+
+    /// `instance` runs block `instance_id` in the chain built for spec
+    /// `generation`: its state can be saved from now on
+    pub fn register_state(&self, instance_id: usize, generation: u64, instance: &PluginInstance) {
+        #[cfg(feature = "lv2")]
+        if let Some(live) = instance.live_state() {
+            self.states.register(instance_id, generation, live);
+        }
+        let _ = (instance_id, generation, instance);
+    }
+
+    /// Save the state of the running blocks whose plugin has one, from
+    /// chains built for spec `since` or later. Not real-time safe; runs
+    /// while the chain plays.
+    pub fn save_states(&self, since: u64) -> HashMap<usize, SavedState> {
+        #[cfg(feature = "lv2")]
+        {
+            self.states
+                .save_all(since)
+                .into_iter()
+                .map(|(id, saved)| {
+                    let saved = SavedState {
+                        uri: saved.uri,
+                        generation: saved.generation,
+                        state: saved.state,
+                    };
+                    (id, saved)
+                })
+                .collect()
+        }
+        #[cfg(not(feature = "lv2"))]
+        {
+            let _ = since;
+            HashMap::new()
         }
     }
 
@@ -106,8 +237,9 @@ impl Lv2Host {
                 scanner,
                 #[cfg(feature = "lv2")]
                 world: None,
+                views: Mutex::default(),
             },
-            None,
+            Sources::default(),
         )
     }
 
@@ -117,16 +249,38 @@ impl Lv2Host {
     /// the audio thread.
     pub fn rescan(&self) -> usize {
         info!("Rescanning LV2 plugins");
-        let fresh = Arc::new(Catalogue::scan(self.path.as_deref()));
+        let fresh = Arc::new(Catalogue::scan(&self.sources, self.sample_rate()));
         let count = fresh.plugins().len();
         let old = std::mem::replace(&mut *self.current.write_locked(), fresh);
         self.retired.locked().push(old);
         count
     }
 
+    /// Sample rate the plugins were scanned at
+    pub fn sample_rate(&self) -> f32 {
+        f32::from_bits(self.sample_rate.load(Ordering::Relaxed))
+    }
+
+    /// Set the engine's sample rate. The ranges of controls given in
+    /// fractions of it (lv2:sampleRate) depend on it, so a rate other than
+    /// the one scanned at scans again. Not real-time safe.
+    pub fn set_sample_rate(&self, rate: f32) {
+        if !rate.is_finite() || rate <= 0.0 {
+            return;
+        }
+        if self.sample_rate.swap(rate.to_bits(), Ordering::Relaxed) != rate.to_bits() {
+            self.rescan();
+        }
+    }
+
     /// The plugins of the latest scan
     pub fn scanner(&self) -> Arc<Catalogue> {
         self.current.read_locked().clone()
+    }
+
+    /// The plugins shipped with the app
+    pub fn bundled(&self) -> &[Bundled] {
+        &self.sources.bundled
     }
 
     /// True when only demo plugins are available
@@ -144,11 +298,13 @@ impl Lv2Host {
         max_block: usize,
         file: Option<&Path>,
     ) -> Result<PluginInstance> {
-        self.instantiate_channel(uri, instance_id, sample_rate, max_block, file, None)
+        self.instantiate_channel(uri, instance_id, sample_rate, max_block, file, None, None)
     }
 
     /// Like `instantiate`; impulse response blocks load the given channel
-    /// of their file (one side of a stereo response)
+    /// of their file (one side of a stereo response), LV2 plugins get
+    /// their saved `state` (see `lv2_state`)
+    #[allow(clippy::too_many_arguments)]
     pub fn instantiate_channel(
         &self,
         uri: &str,
@@ -157,6 +313,7 @@ impl Lv2Host {
         max_block: usize,
         file: Option<&Path>,
         channel: Option<usize>,
+        state: Option<&str>,
     ) -> Result<PluginInstance> {
         let catalogue = self.scanner();
         let info = catalogue
@@ -195,10 +352,18 @@ impl Lv2Host {
 
         #[cfg(feature = "lv2")]
         if let Some(world) = &catalogue.world {
-            return PluginInstance::lv2(world, info, instance_id, sample_rate, max_block);
+            return PluginInstance::lv2(
+                world,
+                info,
+                instance_id,
+                sample_rate,
+                max_block,
+                &self.data_dir,
+                state,
+            );
         }
 
-        let _ = sample_rate;
+        let _ = (sample_rate, state);
         Err(anyhow::anyhow!("No LV2 world to instantiate {}", uri))
     }
 }
@@ -207,58 +372,104 @@ impl Lv2Host {
 /// Unlike the default host, it does not fall back to the demo plugins.
 #[cfg(feature = "lv2")]
 pub fn host_from_path(path: &str) -> Lv2Host {
-    let world = world_on(path);
-    let plugins = discovery::scan(&world);
+    host_on(Sources {
+        path: Some(path.to_string()),
+        ..Sources::default()
+    })
+}
+
+/// Like `host_from_path`, with `data_dir` as the data directory (where
+/// plugin states keep their files), for tests
+#[cfg(feature = "lv2")]
+pub fn host_with_data(path: &str, data_dir: &Path) -> Lv2Host {
+    host_on(Sources {
+        path: Some(path.to_string()),
+        data: Some(data_dir.join("lv2")),
+        ..Sources::default()
+    })
+}
+
+/// Like `host_from_path`, with the data folder `data` and the plugins
+/// bundled in the folder `bundled` (an app's `lv2`), for tests
+#[cfg(feature = "lv2")]
+pub fn host_with_bundled(path: &str, data: &Path, bundled: &Path) -> Lv2Host {
+    host_on(Sources {
+        path: Some(path.to_string()),
+        data: Some(data.to_path_buf()),
+        bundled: bundled::list(bundled),
+    })
+}
+
+#[cfg(feature = "lv2")]
+fn host_on(sources: Sources) -> Lv2Host {
+    let world = world(&sources);
+    let plugins = discovery::scan(&world, NOMINAL_SAMPLE_RATE);
     Lv2Host::with(
         Catalogue {
             scanner: PluginScanner::from_plugins(plugins),
             world: Some(world),
+            views: Mutex::default(),
         },
-        Some(path.to_string()),
+        sources,
     )
 }
 
-/// The LV2 folder of the data directory, where the store installs and the
-/// owner may copy bundles by hand: loaded even when `LV2_PATH` (set by the
-/// OS image to include it) does not list it, as on a desktop
+/// The lilv world of `sources`. A plugin found twice keeps its newest
+/// version (lv2:minorVersion, lv2:microVersion), else the copy loaded
+/// first: the bundled plugins go first unless the data folder holds a
+/// newer copy or one put there by hand (`bundled::load_order`).
 #[cfg(feature = "lv2")]
-fn load_data_bundles(world: &lilv::World) {
-    let dir = crate::state::data_dir().join("lv2");
+fn world(sources: &Sources) -> lilv::World {
+    let world = lilv::World::new();
+    if let Some(path) = &sources.path {
+        world.set_option(
+            "http://drobilla.net/ns/lilv#lv2-path",
+            &world.new_string(path),
+        );
+    }
+    let (first, last) = bundled::load_order(&sources.bundled, sources.data.as_deref());
+    for bundle in first {
+        load_bundle(&world, &bundle.path);
+    }
+    world.load_all();
+    if let Some(data) = &sources.data {
+        load_data_bundles(&world, data, sources.path.as_deref());
+    }
+    for bundle in last {
+        load_bundle(&world, &bundle.path);
+    }
+    world
+}
+
+/// The LV2 folder of the data directory, where the store installs and the
+/// owner may copy bundles by hand: loaded even when the LV2 path (`path`,
+/// else `LV2_PATH`, set by the OS image to include it) does not list it,
+/// as on a desktop
+#[cfg(feature = "lv2")]
+fn load_data_bundles(world: &lilv::World, dir: &Path, path: Option<&str>) {
     let separator = if cfg!(windows) { ';' } else { ':' };
-    let listed = std::env::var("LV2_PATH").is_ok_and(|path| {
+    let path = path
+        .map(str::to_string)
+        .or_else(|| std::env::var("LV2_PATH").ok());
+    let listed = path.is_some_and(|path| {
         path.split(separator)
             .any(|p| Path::new(p).canonicalize().ok() == dir.canonicalize().ok())
     });
-    let Ok(entries) = std::fs::read_dir(&dir) else {
-        return;
-    };
     if listed {
         return;
     }
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        if !path.is_dir() || !name.ends_with(".lv2") || name.starts_with('.') {
-            continue;
-        }
-        let mut bundle = path.display().to_string();
-        if !bundle.ends_with(std::path::MAIN_SEPARATOR) {
-            bundle.push(std::path::MAIN_SEPARATOR);
-        }
-        world.load_bundle(&world.new_file_uri(None, &bundle));
+    for bundle in super::lv2_dir::bundles(dir) {
+        load_bundle(world, &dir.join(bundle));
     }
 }
 
 #[cfg(feature = "lv2")]
-fn world_on(path: &str) -> lilv::World {
-    let world = lilv::World::new();
-    world.set_option(
-        "http://drobilla.net/ns/lilv#lv2-path",
-        &world.new_string(path),
-    );
-    world.load_all();
-    world
+fn load_bundle(world: &lilv::World, bundle: &Path) {
+    let mut uri = bundle.display().to_string();
+    if !uri.ends_with(std::path::MAIN_SEPARATOR) {
+        uri.push(std::path::MAIN_SEPARATOR);
+    }
+    world.load_bundle(&world.new_file_uri(None, &uri));
 }
 
 #[cfg(feature = "lv2")]
@@ -266,7 +477,8 @@ mod discovery {
     use super::super::faceplate::{self, Terms};
     use super::super::lv2_features::SUPPORTED_FEATURES;
     use super::super::scanner::{
-        FactoryPreset, FileParam, PluginCategory, PluginInfo, PortInfo, PortType, Stream,
+        control_range, FactoryPreset, FileParam, PluginCategory, PluginInfo, PortInfo, PortType,
+        Stream,
     };
     use lilv::node::Node;
     use lilv::World;
@@ -478,10 +690,11 @@ mod discovery {
             tagline: text("tagline"),
             view: resource("view"),
             dynamics: resource("dynamics"),
+            waveform: resource("waveform"),
         }
     }
 
-    pub fn scan(world: &World) -> Vec<PluginInfo> {
+    pub fn scan(world: &World, sample_rate: f32) -> Vec<PluginInfo> {
         let uri = |s: &str| world.new_uri(s);
         let audio = uri(&format!("{LV2}AudioPort"));
         let control = uri(&format!("{LV2}ControlPort"));
@@ -493,6 +706,7 @@ mod discovery {
         let enumeration = uri(&format!("{LV2}enumeration"));
         let optional = uri(&format!("{LV2}connectionOptional"));
         let logarithmic = uri("http://lv2plug.in/ns/ext/port-props#logarithmic");
+        let rate_relative = uri(&format!("{LV2}sampleRate"));
         let unit = uri("http://lv2plug.in/ns/extensions/units#unit");
         let designation = uri(&format!("{LV2}designation"));
         let bpm = uri("http://lv2plug.in/ns/ext/time#beatsPerMinute");
@@ -569,12 +783,12 @@ mod discovery {
                 let range = port.range();
                 let finite =
                     |n: &Option<Node>| n.as_ref().and_then(number).filter(|v| v.is_finite());
-                let (a, b) = (
-                    finite(&range.minimum).unwrap_or(0.0),
-                    finite(&range.maximum).unwrap_or(1.0),
+                let (min, max, default) = control_range(
+                    finite(&range.minimum),
+                    finite(&range.maximum),
+                    finite(&range.default),
+                    port.has_property(&rate_relative).then_some(sample_rate),
                 );
-                let (min, max) = (a.min(b), a.max(b));
-                let default = finite(&range.default).unwrap_or(min).min(max).max(min);
                 // By value: RDF has no order, lilv gives them as stored
                 let mut scale_points: Vec<(String, f32)> = port
                     .scale_points()
@@ -633,6 +847,7 @@ mod discovery {
                         .then(|| port.get(&face_stream))
                         .flatten()
                         .and_then(|node| stream(world, &node)),
+                    default_from: None,
                 });
             }
             ports.sort_by_key(|p| p.index);

@@ -1,5 +1,6 @@
 //! Use a phone or tablet as the pedal's screen: a web app served by the
-//! pedal, for boards without a touchscreen (or without any screen).
+//! pedal: the screen of a board without a display, a second control
+//! surface next to one.
 //!
 //! Off until a password is set (pedalboard.txt or Settings → Remote
 //! control): nothing listens on the network before. Two views share one
@@ -7,7 +8,7 @@
 //!
 //! - the full editor, the pedal's own UI drawn in memory and streamed as
 //!   pictures (pointer and keys go back), when the app runs without a
-//!   touchscreen;
+//!   display (see `display`);
 //! - the live view, a portrait page for the stage: presets, scenes,
 //!   blocks and knobs, tuner, tap tempo.
 //!
@@ -48,7 +49,7 @@ pub type Dispatcher = Box<dyn Fn(Command) + Send + Sync>;
 #[derive(Debug, Clone, Default, serde::Serialize)]
 pub struct Status {
     pub version: String,
-    /// The app runs without a touchscreen: the full editor is the screen
+    /// The app runs without a display: the full editor is the screen
     pub editor: bool,
     pub port: u16,
 }
@@ -73,6 +74,9 @@ pub struct Remote {
     status: Mutex<Status>,
     /// Names of the pedal accepted in the Host header
     names: Vec<String>,
+    /// The pedal's own mDNS name ("openrig-3f2a.local"), the address the
+    /// phone app keeps
+    name: Option<String>,
     /// Where backups are read from and restored to
     data_dir: std::path::PathBuf,
     /// Called once a backup uploaded is ready: the app restarts to restore it
@@ -100,6 +104,7 @@ impl Remote {
             dispatcher: Mutex::new(None),
             status: Mutex::new(status),
             names: net::local_names(&hostname),
+            name: net::mdns_name(&hostname),
             data_dir: data_dir.to_path_buf(),
             restore_hook: Mutex::new(None),
         })
@@ -133,6 +138,17 @@ impl Remote {
         self.status.locked().clone()
     }
 
+    /// The pedal's own mDNS name ("openrig-3f2a.local"), if it has one
+    pub fn name(&self) -> Option<&str> {
+        self.name.as_deref()
+    }
+
+    /// Where to open the remote by name ("http://openrig-3f2a.local")
+    pub fn url(&self) -> Option<String> {
+        let port = self.status.locked().port;
+        self.name.as_deref().map(|name| net::url(name, port))
+    }
+
     pub fn set_port(&self, port: u16) {
         self.status.locked().port = port;
     }
@@ -159,8 +175,8 @@ impl Remote {
     }
 
     /// A window of this size (a new size sends the whole window)
-    fn request_size(&self, width: u32, height: u32) {
-        self.requests.locked().size = Some((width, height));
+    fn request_size(&self, size: frames::WindowSize) {
+        self.requests.locked().size = Some(size);
     }
 
     /// The whole window in the next picture

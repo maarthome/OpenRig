@@ -1,28 +1,41 @@
 //! openrig.eu in the Rigs panel: browse and search the community's rigs,
 //! open one, install it (downloaded, then the panel's import: plan, store
-//! plugins, TONE3000 models, new preset), link the pedalboard to an
-//! account (device code), favourites, and publishing the current preset.
+//! plugins, TONE3000 models, new preset), favourites, and publishing the
+//! current preset. The account card in Settings: link the pedalboard
+//! (device code), keep the account's board in step with the hardware
+//! found here (sent on its own when it changed or the app was updated),
+//! show the TONE3000 profile on the site.
 //! Every network call runs on a worker thread; answers come back through
 //! `ui()` and are dropped when the user moved on.
 
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use slint::{ComponentHandle, Weak};
 use tracing::{info, warn};
 
+use pedalboard::rigs::detect::{self, Changes, HardwareId, Pushed};
 use pedalboard::rigs::export;
 use pedalboard::rigs::format::Rig;
 use pedalboard::rigs::online::{
-    self, Account, ApiError, Client, Detail, LinkEvent, Linking, Page as RigPage, Query, Summary,
+    self, Account, ApiError, Client, Detail, HardwareReport, LinkEvent, Linking, Page as RigPage,
+    Query, Summary,
 };
 use pedalboard::state::{data_dir, AppState};
+use pedalboard::ui::text::{self, plural};
 
-use crate::{model, show_status, spawn, ui, App, OnlineDep, OnlineRig, Rigs, RigsOnline};
+use crate::{job, model, show_status, spawn, ui, App, OnlineDep, OnlineRig, Rigs, RigsOnline};
 
 /// Rigs asked for per page
 const PER_PAGE: u32 = 24;
+
+/// How often the hardware is read again (a MIDI pedal plugged in, a sound
+/// card removed): a few small sysfs files, cheap
+const HARDWARE_EVERY: Duration = Duration::from_secs(5);
+/// Reads in a row that must agree before the hardware counts (~10 s)
+const STABLE_READS: u32 = 3;
 
 #[derive(Default)]
 struct Page {
@@ -42,6 +55,13 @@ struct Page {
     /// The exported preset waiting to be published, and the account's rig
     /// of the same name
     publish: Option<(Rig, Option<Summary>)>,
+    /// The hardware found now (None: not read yet)
+    hardware: Option<Vec<HardwareId>>,
+    /// What was sent to the account's board last
+    pushed: Option<Pushed>,
+    /// Reports that failed in a row, and the timer of the next try
+    board_failures: u32,
+    board_retry: Option<slint::Timer>,
 }
 
 thread_local! {
@@ -69,8 +89,17 @@ pub fn setup(app: &App, state: &Arc<AppState>) {
         .to_string();
     online.set_site(host.into());
     let account = Account::load(&data_dir(), &base);
-    with_page(|p| p.account = account);
+    let pushed = Pushed::load(&data_dir());
+    with_page(|p| {
+        p.account = account;
+        p.pushed = pushed;
+    });
     apply_account(app);
+    refresh_profile(&app.as_weak());
+    if detect::supported() {
+        online.set_board_available(true);
+        watch_hardware(app.as_weak());
+    }
 
     {
         let weak = app.as_weak();
@@ -174,6 +203,22 @@ pub fn setup(app: &App, state: &Arc<AppState>) {
         });
     }
     {
+        let weak = app.as_weak();
+        online.on_open_account(move || {
+            if let Some(app) = weak.upgrade() {
+                app.invoke_open_openrig_account();
+            }
+        });
+    }
+    {
+        let weak = app.as_weak();
+        online.on_show_t3k(move |on| {
+            if let Some(app) = weak.upgrade() {
+                show_t3k(&app, on);
+            }
+        });
+    }
+    {
         let (weak, st) = (app.as_weak(), state.clone());
         online.on_open_publish(move || {
             if let Some(app) = weak.upgrade() {
@@ -203,12 +248,15 @@ fn apply_account(app: &App) {
         None => {
             online.set_link_status("signed-out".into());
             online.set_login("".into());
+            online.set_confirm_unlink(false);
+            online.set_t3k_shown(false);
             if online.get_tab() == 1 {
                 online.set_tab(0);
                 with_page(|p| p.tab = 0);
             }
         }
     }
+    show_board(app);
 }
 
 /// The site refused the token: forget it here
@@ -276,18 +324,17 @@ fn load(app: &App, more: bool) {
     online.set_loading(true);
     online.set_error("".into());
     let client = client();
-    let weak = app.as_weak();
-    let started = spawn("openrig-list", move || {
-        let result = if tab == 1 {
+    let work = move |_: &Weak<App>| {
+        if tab == 1 {
             client.favourites()
         } else {
             client.list(&query)
-        };
-        ui(&weak, move |app| shown(app, generation, tab, result));
+        }
+    };
+    job(app, "openrig-list", work, move |app, result| match result {
+        Some(result) => shown(app, generation, tab, result),
+        None => app.global::<RigsOnline>().set_loading(false),
     });
-    if !started {
-        online.set_loading(false);
-    }
 }
 
 /// A page arrived
@@ -319,11 +366,7 @@ fn shown(app: &App, generation: u64, tab: i32, result: Result<RigPage, ApiError>
         p.rigs.extend(page.items);
     });
     online.set_has_more(more);
-    online.set_count(if total == 1 {
-        "1 rig".into()
-    } else {
-        format!("{total} rigs").into()
-    });
+    online.set_count(plural(total, "rig").into());
     refresh_cards(app);
 }
 
@@ -345,13 +388,6 @@ fn refresh_cards(app: &App) {
             favourite,
             ..detail
         });
-    }
-}
-
-fn plural(n: impl Into<i64>, word: &str) -> String {
-    match n.into() {
-        1 => format!("1 {word}"),
-        n => format!("{n} {word}s"),
     }
 }
 
@@ -506,12 +542,8 @@ fn show_detail(app: &App, detail: &Detail, here: &[bool]) {
         .iter()
         .take(5)
         .map(|v| {
-            let date = chrono::DateTime::from_timestamp(v.created_at, 0)
-                .map(|d| {
-                    d.with_timezone(&chrono::Local)
-                        .format(" (%d/%m/%Y)")
-                        .to_string()
-                })
+            let date = text::from_timestamp(v.created_at)
+                .map(|d| format!(" ({})", text::date(d)))
                 .unwrap_or_default();
             if v.changelog.trim().is_empty() {
                 format!("v{}{date}", v.version)
@@ -544,11 +576,18 @@ fn install(app: &App, state: &Arc<AppState>, slug: &str) {
     .unwrap_or_else(|| slug.to_string());
     online.set_progress(format!("Downloading {name}…").into());
     let client = client();
-    let (weak, st, slug) = (app.as_weak(), state.clone(), slug.to_string());
-    let started = spawn("openrig-download", move || {
-        let result = client.download(&slug, None);
-        ui(&weak, move |app| {
-            let online = app.global::<RigsOnline>();
+    let (st, slug) = (state.clone(), slug.to_string());
+    let work = {
+        let slug = slug.clone();
+        move |_: &Weak<App>| client.download(&slug, None)
+    };
+    job(app, "openrig-download", work, move |app, result| {
+        let online = app.global::<RigsOnline>();
+        let Some(result) = result else {
+            online.set_progress("".into());
+            return;
+        };
+        {
             match result {
                 Ok(rig) => {
                     online.set_progress("".into());
@@ -561,11 +600,8 @@ fn install(app: &App, state: &Arc<AppState>, slug: &str) {
                     show_status(app, format!("Not downloaded: {e}").into());
                 }
             }
-        });
+        }
     });
-    if !started {
-        online.set_progress("".into());
-    }
 }
 
 /// Favourite the opened rig, or not any more
@@ -636,12 +672,17 @@ fn link_event(app: &App, generation: u64, event: LinkEvent) {
             online.set_link_status("waiting".into());
         }
         LinkEvent::Linked(account) => {
+            // A new link is a new board to fill, whatever was sent before
             with_page(|p| {
                 p.account = Some(account);
                 p.linking = None;
+                p.pushed = None;
             });
+            Pushed::delete(&data_dir());
             apply_account(app);
             refresh_favourites(&app.as_weak());
+            refresh_profile(&app.as_weak());
+            report_board(app);
             show_status(
                 app,
                 format!("Linked to {} as @{}", online.get_site(), online.get_login()).into(),
@@ -664,7 +705,14 @@ fn unlink(app: &App) {
     let Some(account) = with_page(|p| p.account.take()).flatten() else {
         return;
     };
-    with_page(|p| p.favourites.clear());
+    with_page(|p| {
+        p.favourites.clear();
+        p.pushed = None;
+        p.board_failures = 0;
+        p.board_retry = None;
+    });
+    // Another account may have another board
+    Pushed::delete(&data_dir());
     apply_account(app);
     refresh_cards(app);
     let weak = app.as_weak();
@@ -711,28 +759,33 @@ fn open_publish(app: &App, state: &Arc<AppState>) {
     online.set_publish_url("".into());
     online.set_publish_open(true);
     let author = state.rig_author();
-    let (weak, st) = (app.as_weak(), state.clone());
-    let started = spawn("openrig-publish-check", move || {
-        let result =
-            crate::rigs_ui::export_preset(&st, &preset, author, export::Options::default()).map(
-                |exported| {
-                    let blockers = online::publish_blockers(&exported);
-                    let own = if blockers.is_empty() {
-                        account
-                            .client()
-                            .own_rig(&account.login, &exported.rig.meta.name)
-                            .unwrap_or_else(|e| {
-                                warn!(error = %e, "openrig.eu: own rigs not checked");
-                                None
-                            })
-                    } else {
-                        None
-                    };
-                    (exported.rig, blockers, own)
-                },
-            );
-        ui(&weak, move |app| {
-            let online = app.global::<RigsOnline>();
+    let st = state.clone();
+    let work = move |_: &Weak<App>| {
+        crate::rigs_ui::export_preset(&st, &preset, author, export::Options::default()).map(
+            |exported| {
+                let blockers = online::publish_blockers(&exported);
+                let own = if blockers.is_empty() {
+                    account
+                        .client()
+                        .own_rig(&account.login, &exported.rig.meta.name)
+                        .unwrap_or_else(|e| {
+                            warn!(error = %e, "openrig.eu: own rigs not checked");
+                            None
+                        })
+                } else {
+                    None
+                };
+                (exported.rig, blockers, own)
+            },
+        )
+    };
+    job(app, "openrig-publish-check", work, |app, result| {
+        let online = app.global::<RigsOnline>();
+        let Some(result) = result else {
+            online.set_publish_open(false);
+            return;
+        };
+        {
             match result {
                 Ok((_, blockers, _)) if !blockers.is_empty() => {
                     let blockers: Vec<slint::SharedString> =
@@ -759,11 +812,8 @@ fn open_publish(app: &App, state: &Arc<AppState>) {
                     online.set_publish_state("blocked".into());
                 }
             }
-        });
+        }
     });
-    if !started {
-        online.set_publish_open(false);
-    }
 }
 
 /// Upload the exported preset: a new rig, or a new version of the
@@ -800,19 +850,25 @@ fn publish(app: &App) {
     };
     online.set_publish_state("publishing".into());
     online.set_publish_message("".into());
-    let weak = app.as_weak();
-    let started = spawn("openrig-publish", move || {
+    let new_version = version_of.is_some();
+    let work = move |_: &Weak<App>| {
         let client = account.client();
-        let result = match &version_of {
+        match &version_of {
             Some(slug) => client.new_version(slug, &file, &changelog),
             None => client.publish(&file, &style),
+        }
+    };
+    job(app, "openrig-publish", work, move |app, result| {
+        let online = app.global::<RigsOnline>();
+        let Some(result) = result else {
+            online.set_publish_state("failed".into());
+            return;
         };
-        ui(&weak, move |app| {
-            let online = app.global::<RigsOnline>();
+        {
             match result {
                 Ok(summary) => {
                     info!(slug = %summary.slug, version = summary.version, "Rig published on openrig.eu");
-                    let message = if version_of.is_some() {
+                    let message = if new_version {
                         format!(
                             "Version {} of \"{}\" published",
                             summary.version, summary.name
@@ -829,7 +885,7 @@ fn publish(app: &App) {
                 Err(ApiError::Unauthorized) => {
                     online.set_publish_open(false);
                     signed_out(app);
-                    online.set_account_open(true);
+                    app.invoke_open_openrig_account();
                 }
                 Err(e) => {
                     warn!(error = %e, "Rig not published");
@@ -837,9 +893,327 @@ fn publish(app: &App) {
                     online.set_publish_state("failed".into());
                 }
             }
+        }
+    });
+}
+
+/// Whether the profile shows a TONE3000 link (`GET /me`)
+fn refresh_profile(weak: &Weak<App>) {
+    let Some(account) = with_page(|p| p.account.clone()).flatten() else {
+        return;
+    };
+    let weak = weak.clone();
+    spawn("openrig-me", move || {
+        let result = account.client().me();
+        ui(&weak, move |app| match result {
+            Ok(me) => app
+                .global::<RigsOnline>()
+                .set_t3k_shown(me.tone3000.is_some()),
+            Err(ApiError::Unauthorized) => signed_out(app),
+            // Offline or an older site: the toggle simply starts off
+            Err(e) => info!(error = %e, "openrig.eu profile not read"),
         });
     });
-    if !started {
-        online.set_publish_state("failed".into());
+}
+
+/// Show the TONE3000 account linked here on the openrig.eu profile, or no more
+fn show_t3k(app: &App, on: bool) {
+    let online = app.global::<RigsOnline>();
+    if online.get_t3k_busy() {
+        return;
+    }
+    let username = app.get_t3k_username().to_string();
+    if on && username.is_empty() {
+        return;
+    }
+    let Some(account) = with_page(|p| p.account.clone()).flatten() else {
+        return;
+    };
+    online.set_t3k_busy(true);
+    online.set_link_error("".into());
+    let weak = app.as_weak();
+    spawn("openrig-tone3000", move || {
+        let result = account
+            .client()
+            .set_tone3000(on.then_some(username.as_str()));
+        ui(&weak, move |app| {
+            let online = app.global::<RigsOnline>();
+            online.set_t3k_busy(false);
+            match result {
+                Ok(()) => {
+                    online.set_t3k_shown(on);
+                    let message = if on {
+                        format!("Your {} profile links to TONE3000", online.get_site())
+                    } else {
+                        format!(
+                            "Your {} profile no longer links to TONE3000",
+                            online.get_site()
+                        )
+                    };
+                    show_status(app, message.into());
+                }
+                Err(ApiError::Unauthorized) => signed_out(app),
+                Err(e) => online.set_link_error(e.to_string().into()),
+            }
+        });
+    });
+}
+
+/// Read the hardware every few seconds on a worker; the UI hears of it
+/// once it stopped changing (a hub's devices come one by one)
+fn watch_hardware(weak: Weak<App>) {
+    spawn("openrig-hardware", move || {
+        let mut last: Option<Vec<HardwareId>> = None;
+        let mut same = 0;
+        let mut told: Option<Vec<HardwareId>> = None;
+        loop {
+            let now = detect::scan();
+            if last.as_ref() == Some(&now) {
+                same += 1;
+            } else {
+                last = Some(now.clone());
+                same = 1;
+            }
+            if same >= STABLE_READS && told.as_ref() != Some(&now) {
+                told = Some(now.clone());
+                // The app is gone: stop reading
+                if slint::invoke_from_event_loop({
+                    let weak = weak.clone();
+                    move || {
+                        if let Some(app) = weak.upgrade() {
+                            with_page(|p| p.hardware = Some(now));
+                            report_board(&app);
+                        }
+                    }
+                })
+                .is_err()
+                {
+                    return;
+                }
+            }
+            std::thread::sleep(HARDWARE_EVERY);
+        }
+    });
+}
+
+/// Show what the last report gave, and when it was sent
+fn show_board(app: &App) {
+    let online = app.global::<RigsOnline>();
+    let Some((linked, pushed)) = with_page(|p| (p.account.is_some(), p.pushed.clone())) else {
+        return;
+    };
+    match pushed.filter(|_| linked) {
+        Some(pushed) => {
+            online.set_board_message(pushed.result.as_str().into());
+            online.set_board_when(sent_when(pushed.at).into());
+        }
+        None => {
+            online.set_board_status("".into());
+            online.set_board_message("".into());
+            online.set_board_when("".into());
+        }
+    }
+}
+
+/// "Sent on 30 Nov at 21:05"
+fn sent_when(at: u64) -> String {
+    i64::try_from(at)
+        .ok()
+        .and_then(text::from_timestamp)
+        .map(|d| d.format("Sent on %-d %b at %H:%M").to_string())
+        .unwrap_or_default()
+}
+
+/// Keep the account's board in step: when linked, send the hardware found
+/// here if it differs from what was sent last, or if another version of
+/// the app sent it. A failure tries again later, quietly
+fn report_board(app: &App) {
+    let online = app.global::<RigsOnline>();
+    if !detect::supported() || online.get_board_status() == "sending" {
+        return;
+    }
+    let Some((Some(account), Some(ids), pushed, waiting)) = with_page(|p| {
+        (
+            p.account.clone(),
+            p.hardware.clone(),
+            p.pushed.clone(),
+            p.board_retry.is_some(),
+        )
+    }) else {
+        return;
+    };
+    if waiting || ids.is_empty() || !Pushed::outdated(pushed.as_ref(), &ids) {
+        return;
+    }
+    let changes = Changes::between(
+        pushed
+            .as_ref()
+            .map(|p| p.ids.as_slice())
+            .unwrap_or_default(),
+        &ids,
+    );
+    let why = if changes.is_empty() {
+        "app updated".to_string()
+    } else {
+        changes.summary()
+    };
+    info!(why = %why, "Sending the board hardware");
+    online.set_board_status("sending".into());
+    let site = online.get_site().to_string();
+    let weak = app.as_weak();
+    spawn("openrig-board", move || {
+        let result = account.client().send_hardware(&ids).map(|report| {
+            let pushed = Pushed {
+                ids,
+                at: SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or_default(),
+                board_url: report
+                    .board
+                    .as_ref()
+                    .map(|b| b.url.clone())
+                    .unwrap_or_default(),
+                app_version: env!("CARGO_PKG_VERSION").to_string(),
+                result: board_result(&report, &site),
+            };
+            if let Err(e) = pushed.save(&data_dir()) {
+                // Sent all the same: sent again at the next start
+                warn!(
+                    error = format_args!("{e:#}"),
+                    "Board hardware state not saved"
+                );
+            }
+            (report, pushed)
+        });
+        ui(&weak, move |app| {
+            let online = app.global::<RigsOnline>();
+            match result {
+                Ok((report, pushed)) => {
+                    info!(
+                        applied = report.applied,
+                        parts = report.parts.len(),
+                        unknown = report.unknown.len(),
+                        "Board hardware sent"
+                    );
+                    online.set_board_status("".into());
+                    with_page(|p| {
+                        p.pushed = Some(pushed);
+                        p.board_failures = 0;
+                    });
+                    show_board(app);
+                    // The hardware changed while it was sent
+                    report_board(app);
+                }
+                Err(ApiError::Unauthorized) => {
+                    online.set_board_status("".into());
+                    signed_out(app);
+                }
+                Err(e) => {
+                    let failures = with_page(|p| {
+                        p.board_failures += 1;
+                        p.board_failures
+                    })
+                    .unwrap_or(1);
+                    online.set_board_status("retry".into());
+                    let delay = retry_delay(&e, failures);
+                    warn!(error = %e, retry_in_s = delay.as_secs(), "Board hardware not sent");
+                    let weak = app.as_weak();
+                    let timer = slint::Timer::default();
+                    timer.start(slint::TimerMode::SingleShot, delay, move || {
+                        if let Some(app) = weak.upgrade() {
+                            with_page(|p| p.board_retry = None);
+                            report_board(&app);
+                        }
+                    });
+                    with_page(|p| p.board_retry = Some(timer));
+                }
+            }
+        });
+    });
+}
+
+/// How long to wait before sending again after `failures` failures in a
+/// row: 1, 2, 4… minutes up to an hour; a full hourly quota waits longer
+fn retry_delay(error: &ApiError, failures: u32) -> Duration {
+    let minutes = 1u64 << failures.saturating_sub(1).min(6);
+    let minutes = match error {
+        ApiError::RateLimited(_) => minutes.max(20),
+        _ => minutes,
+    };
+    Duration::from_secs(minutes.min(60) * 60)
+}
+
+/// What the site made of the hardware, in words: where to name the parts
+/// it does not know yet (they show raw on the board until then), else
+/// where the board is
+fn board_result(report: &HardwareReport, site: &str) -> String {
+    let short = |url: &str| {
+        url.trim_start_matches("https://")
+            .trim_start_matches("http://")
+            .trim_end_matches('/')
+            .to_string()
+    };
+    let parts = match report.parts.len() {
+        0 => "no part recognised".to_string(),
+        1 => "1 part recognised".to_string(),
+        n => format!("{n} parts recognised"),
+    };
+    let named = match report.unknown.len() {
+        0 => None,
+        n => {
+            let review = match report.review_url.as_str() {
+                "" => site.to_string(),
+                url => short(url),
+            };
+            Some(format!("{n} not named yet: name them on {review}"))
+        }
+    };
+    // The site makes the board when there is none, so it always names one
+    let board = report
+        .board
+        .as_ref()
+        .map(|b| short(&b.url))
+        .unwrap_or_else(|| site.to_string());
+    match named {
+        Some(named) => format!("Board updated: {parts}, {named}"),
+        None => format!("Board updated: {parts}. See it on {board}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pedalboard::rigs::online::BoardRef;
+
+    fn report(applied: bool, unknown: usize) -> HardwareReport {
+        HardwareReport {
+            applied,
+            board: applied.then(|| BoardRef {
+                url: "https://openrig.eu/u/alice".into(),
+                version: 2,
+            }),
+            unknown: (0..unknown)
+                .map(|i| HardwareId::new("usb", &format!("1234:{i:04x}"), "Some pedal"))
+                .collect(),
+            review_url: "https://openrig.eu/settings/board".into(),
+            ..HardwareReport::default()
+        }
+    }
+
+    #[test]
+    fn the_result_points_to_what_is_left_to_do() {
+        assert_eq!(
+            board_result(&report(true, 0), "openrig.eu"),
+            "Board updated: no part recognised. See it on openrig.eu/u/alice"
+        );
+        assert_eq!(
+            board_result(&report(true, 2), "openrig.eu"),
+            "Board updated: no part recognised, 2 not named yet: name them on openrig.eu/settings/board"
+        );
+        assert_eq!(
+            board_result(&report(false, 0), "openrig.eu"),
+            "Board updated: no part recognised. See it on openrig.eu"
+        );
     }
 }

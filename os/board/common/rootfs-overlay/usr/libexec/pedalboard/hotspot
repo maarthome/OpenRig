@@ -10,8 +10,10 @@
 #   on    always started
 #   off   never started
 #
-# The network is OpenRig-XXXX (the end of the Wi-Fi card's address), WPA2
-# with the remote control password as its key; the pedal is 10.42.0.1. Its
+# The network is OpenRig-XXXX (XXXX as in the pedal's name, openrig-xxxx,
+# chosen once by /etc/init.d/S11name), WPA2 with the
+# remote control password as its key; the pedal is 10.42.0.1, also answered
+# as openrig.local and openrig-xxxx.local by the hotspot's DNS. Its
 # NetworkManager profile is written with the password (remote-setup at boot,
 # or Settings → Remote control), and removed with it.
 #
@@ -86,8 +88,15 @@ if [ -n "$phy" ] && command -v iw >/dev/null 2>&1 &&
 	idle
 fi
 
-suffix=$(tr -d ':\n' <"/sys/class/net/$dev/address" | tr a-f A-F | sed 's/.*\(....\)$/\1/')
-ssid="OpenRig-$suffix"
+# OpenRig-XXXX goes with the pedal's name, openrig-xxxx (its host name, set
+# by /etc/init.d/S11name). Without one, the end of the card's address.
+name=$(hostname)
+case "$name" in
+openrig-[0-9a-f][0-9a-f][0-9a-f][0-9a-f]) suffix=${name#openrig-} ;;
+*) suffix=$(tr -d ':\n' <"/sys/class/net/$dev/address" | sed 's/.*\(....\)$/\1/') ;;
+esac
+ssid="OpenRig-$(echo "$suffix" | tr a-f A-F)"
+urls="http://$name.local, http://10.42.0.1"
 if [ "$(nmcli -g 802-11-wireless.ssid connection show id "$ID" 2>/dev/null)" != "$ssid" ] ||
 	[ "$(nmcli -g connection.interface-name connection show id "$ID" 2>/dev/null)" != "$dev" ]; then
 	nmcli connection modify id "$ID" 802-11-wireless.ssid "$ssid" \
@@ -105,7 +114,7 @@ on_network() {
 
 start() {
 	if active || nmcli connection up id "$ID" >/dev/null 2>&1; then
-		status "On: $ssid (http://10.42.0.1)"
+		status "On: $ssid ($urls)"
 	else
 		status "Unavailable: the hotspot did not start (see pedalboard-report)"
 		sleep 60
@@ -130,7 +139,7 @@ was_active=false
 while [ -e "$PROFILE" ]; do
 	if active; then
 		was_active=true
-		status "On: $ssid (http://10.42.0.1)"
+		status "On: $ssid ($urls)"
 		sleep 5
 		continue
 	fi

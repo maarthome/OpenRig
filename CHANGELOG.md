@@ -7,6 +7,260 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.34.1](https://github.com/Siryu6/OpenRig/compare/v0.34.0...v0.34.1) - 2026-12-23
+
+### Fixed
+
+- *(tuner)* mute only while the tuner is open, and remember the Mute switch ([#442](https://github.com/Siryu6/OpenRig/pull/442))
+
+## [0.34.0](https://github.com/Siryu6/OpenRig/compare/v0.33.0...v0.34.0) - 2026-12-20
+
+### Added
+
+- *(remote)* send the Live page's footswitch tiles in the WebSocket state ([#440](https://github.com/Siryu6/OpenRig/pull/440))
+
+### Fixed
+
+- *(midi)* add Switches send a release for press-and-release controllers ([#438](https://github.com/Siryu6/OpenRig/pull/438))
+- *(ui)* tone3000_view/rigs_online button rows take the height of a button ([#429](https://github.com/Siryu6/OpenRig/pull/429))
+- *(remote)* full backup download answers 400 ([#428](https://github.com/Siryu6/OpenRig/pull/428))
+- *(os)* let the app open the I2C bus for external encoders ([#437](https://github.com/Siryu6/OpenRig/pull/437))
+
+## [0.33.0](https://github.com/Siryu6/OpenRig/compare/v0.32.0...v0.33.0) - 2026-12-15
+
+### Added
+
+- *(ui)* make the whole screen larger with Screen zoom ([#431](https://github.com/Siryu6/OpenRig/pull/431))
+
+## [0.32.0](https://github.com/Siryu6/OpenRig/compare/v0.31.0...v0.32.0) - 2026-12-14
+
+### Added
+
+- undo a preset switch that dropped unsaved edits ([#426](https://github.com/Siryu6/OpenRig/pull/426))
+- *(ui)* save the preset from the rack and the block editor ([#425](https://github.com/Siryu6/OpenRig/pull/425))
+
+## [0.31.0](https://github.com/Siryu6/OpenRig/compare/v0.30.0...v0.31.0) - 2026-12-13
+
+### Added
+
+- move, copy and clear scenes from the Live page ([#424](https://github.com/Siryu6/OpenRig/pull/424))
+- *(lv2)* remove plugin state files nothing saved names any more ([#412](https://github.com/Siryu6/OpenRig/pull/412))
+- *(lv2)* keep the plugin state in block settings ([#408](https://github.com/Siryu6/OpenRig/pull/408))
+- *(lv2)* save and restore plugin state with presets and rigs ([#401](https://github.com/Siryu6/OpenRig/pull/401))
+- *(remote)* add the Editor to the phone's home screen and open it by the pedal's name ([#394](https://github.com/Siryu6/OpenRig/pull/394))
+- *(os)* give each pedal its own name, openrig-xxxx.local, at home and on the hotspot ([#393](https://github.com/Siryu6/OpenRig/pull/393))
+- *(os)* switch off with the computer's power button ([#389](https://github.com/Siryu6/OpenRig/pull/389))
+
+### Fixed
+
+- *(os)* build an image again over an earlier build ([#417](https://github.com/Siryu6/OpenRig/pull/417))
+- *(os)* keep the pedal's name on IPv4 only, without its IPv6 address ([#414](https://github.com/Siryu6/OpenRig/pull/414))
+- *(remote)* run headless when the display cannot be opened, instead of restarting in a loop ([#415](https://github.com/Siryu6/OpenRig/pull/415))
+- *(backup)* keep the files plugin states name with the presets ([#410](https://github.com/Siryu6/OpenRig/pull/410))
+- *(remote)* show the UI on any connected display with display=auto ([#406](https://github.com/Siryu6/OpenRig/pull/406))
+- *(midi)* keep MIDI working when the sequencer is not ready at boot ([#404](https://github.com/Siryu6/OpenRig/pull/404))
+- *(remote)* draw the Editor at the screen's pixel density so it is sharp on phones and Retina screens ([#391](https://github.com/Siryu6/OpenRig/pull/391))
+- *(os)* restore sound card mixer settings before JACK starts ([#390](https://github.com/Siryu6/OpenRig/pull/390))
+
+### Other
+
+- *(os)* build the image's app at opt-level 3 ([#421](https://github.com/Siryu6/OpenRig/pull/421))
+- *(os)* try an app change without building a new image ([#420](https://github.com/Siryu6/OpenRig/pull/420))
+- *(os)* keep the compiler cache out of the app's build copy ([#419](https://github.com/Siryu6/OpenRig/pull/419))
+- *(os)* vendor the app's crates again only when Cargo.lock changes ([#418](https://github.com/Siryu6/OpenRig/pull/418))
+- *(os)* boot the QEMU test without any display (QEMU_GPU=none) ([#416](https://github.com/Siryu6/OpenRig/pull/416))
+- *(remote)* serve every built-in web file through the router ([#407](https://github.com/Siryu6/OpenRig/pull/407))
+- tidy up the v0.31 batch before the release ([#395](https://github.com/Siryu6/OpenRig/pull/395))
+
+## [0.30.0](https://github.com/Siryu6/OpenRig/compare/v0.29.0...v0.30.0) - 2026-12-10
+
+### Added
+
+- *(utils)* add a metronome that runs on any page, independent of the looper ([#383](https://github.com/Siryu6/OpenRig/pull/383))
+- *(live)* show footswitches 1-4 on the bottom row as an option ([#380](https://github.com/Siryu6/OpenRig/pull/380))
+
+### Fixed
+
+- *(metronome)* flash the top bar light on every click, and clean up the v0.30 batch ([#384](https://github.com/Siryu6/OpenRig/pull/384))
+- *(tuner)* show a quiet pluck at once and hold the note while it rings ([#382](https://github.com/Siryu6/OpenRig/pull/382))
+- *(session)* keep a session that cannot be restored instead of overwriting it ([#381](https://github.com/Siryu6/OpenRig/pull/381))
+- *(wifi)* join a network while the remote control's hotspot is on ([#379](https://github.com/Siryu6/OpenRig/pull/379))
+- *(store)* delete old store copies of built-in plugins once no update is on trial ([#369](https://github.com/Siryu6/OpenRig/pull/369))
+- *(ci)* reuse the cached system build instead of rebuilding the whole os ([#367](https://github.com/Siryu6/OpenRig/pull/367))
+
+## [0.29.0](https://github.com/Siryu6/OpenRig/compare/v0.28.0...v0.29.0) - 2026-12-08
+
+### Added
+
+- *(os)* ship OpenRig FX 0.4.0 with the app ([#364](https://github.com/Siryu6/OpenRig/pull/364))
+
+## [0.28.0](https://github.com/Siryu6/OpenRig/compare/v0.27.0...v0.28.0) - 2026-12-08
+
+### Added
+
+- *(os)* ship OpenRig FX preinstalled with the app ([#355](https://github.com/Siryu6/OpenRig/pull/355))
+
+### Fixed
+
+- *(ui)* keep the reverb graph's band labels apart on small screens ([#362](https://github.com/Siryu6/OpenRig/pull/362))
+- *(ui)* keep the editor's controls in sight on 800x480 with Trails or Pedal cards ([#357](https://github.com/Siryu6/OpenRig/pull/357))
+
+### Other
+
+- cleanup before 0.28.0 ([#360](https://github.com/Siryu6/OpenRig/pull/360))
+
+## [0.27.0](https://github.com/Siryu6/OpenRig/compare/v0.26.0...v0.27.0) - 2026-12-07
+
+### Added
+
+- *(views)* show a swell's rise and live level in the reverb view, keep slow LFO rates readable ([#349](https://github.com/Siryu6/OpenRig/pull/349))
+- *(views)* draw the sweep of a wah or envelope filter ([#343](https://github.com/Siryu6/OpenRig/pull/343))
+- *(midi)* expression pedal drives pedal controls, with auto on / off ([#341](https://github.com/Siryu6/OpenRig/pull/341)) ([#344](https://github.com/Siryu6/OpenRig/pull/344))
+
+### Fixed
+
+- *(routing)* settle late blocks on their saved settings, fade compensation with them ([#347](https://github.com/Siryu6/OpenRig/pull/347))
+
+### Other
+
+- fold the side paths of the last PRs into the core ([#353](https://github.com/Siryu6/OpenRig/pull/353))
+- *(audio)* drive the chain switcher tests without wall-clock time ([#351](https://github.com/Siryu6/OpenRig/pull/351))
+- build only the app on the cached system when the OS has not changed ([#340](https://github.com/Siryu6/OpenRig/pull/340))
+
+## [0.26.0](https://github.com/Siryu6/OpenRig/compare/v0.25.0...v0.26.0) - 2026-12-07
+
+### Added
+
+- *(audio)* circuit pedals follow the interface input level ([#332](https://github.com/Siryu6/OpenRig/pull/332))
+- *(audio)* delays and reverbs ring out across preset changes (spillover) ([#330](https://github.com/Siryu6/OpenRig/pull/330))
+- *(audio)* per-block trails switch, endless tails capped at 30 s ([#328](https://github.com/Siryu6/OpenRig/pull/328))
+- *(views)* drive transfer curve and tone-stack handles ([#326](https://github.com/Siryu6/OpenRig/pull/326))
+- *(views)* filter cutoff and pitch shift views ([#324](https://github.com/Siryu6/OpenRig/pull/324))
+- *(views)* draw LFO cycles on the tempo and reverb decay slopes ([#322](https://github.com/Siryu6/OpenRig/pull/322))
+- *(store)* install plugins published as zip or tar.bz2 ([#311](https://github.com/Siryu6/OpenRig/pull/311))
+
+### Fixed
+
+- *(views)* draw sample-rate ranges, decimal bands and CAPS shelves right ([#336](https://github.com/Siryu6/OpenRig/pull/336))
+- *(ui)* show the full source name on the Routing & EQ output strips ([#314](https://github.com/Siryu6/OpenRig/pull/314))
+- build without the midi feature again ([#313](https://github.com/Siryu6/OpenRig/pull/313))
+- *(plugins)* send tempo-synced ports one beat in their own unit ([#302](https://github.com/Siryu6/OpenRig/pull/302))
+
+### Other
+
+- callbacks per page, narrower chain internals, one tail limit ([#338](https://github.com/Siryu6/OpenRig/pull/338))
+- split the big files (moves only) ([#334](https://github.com/Siryu6/OpenRig/pull/334))
+- *(views)* one view per plugin, cached per scan, and seven more plugins drawn ([#320](https://github.com/Siryu6/OpenRig/pull/320))
+- *(presets)* call setlists setlists in the code, stop writing the flat plugin list ([#318](https://github.com/Siryu6/OpenRig/pull/318))
+- *(looper)* publish the looper status from the audio thread so the UI never takes its lock ([#316](https://github.com/Siryu6/OpenRig/pull/316))
+- *(state)* read preset names and block URIs without cloning presets or the chain ([#309](https://github.com/Siryu6/OpenRig/pull/309))
+- *(ui)* run page tasks through one job helper and batch store picture redraws ([#307](https://github.com/Siryu6/OpenRig/pull/307))
+- share one HTTPS client and the count, size and date texts ([#305](https://github.com/Siryu6/OpenRig/pull/305))
+- point user steps to the guide and keep the internals here ([#300](https://github.com/Siryu6/OpenRig/pull/300))
+
+## [0.25.0](https://github.com/Siryu6/OpenRig/compare/v0.24.0...v0.25.0) - 2026-12-06
+
+### Added
+
+- *(midi)* navigate the screen with CC57 and CC58 like the encoder ([#298](https://github.com/Siryu6/OpenRig/pull/298))
+
+## [0.24.0](https://github.com/Siryu6/OpenRig/compare/v0.23.1...v0.24.0) - 2026-12-05
+
+### Added
+
+- *(nam)* split normalize and input calibration, with the interface input level ([#295](https://github.com/Siryu6/OpenRig/pull/295))
+
+## [0.23.1](https://github.com/Siryu6/OpenRig/compare/v0.23.0...v0.23.1) - 2026-12-04
+
+### Fixed
+
+- *(os)* Wi-Fi and USB Ethernet on most x86_64 PCs and dongles ([#292](https://github.com/Siryu6/OpenRig/pull/292))
+
+### Other
+
+- *(audio)* wait for the crew's workers instead of counting idle ones in the DSP pool test ([#293](https://github.com/Siryu6/OpenRig/pull/293))
+
+## [0.23.0](https://github.com/Siryu6/OpenRig/compare/v0.22.2...v0.23.0) - 2026-12-03
+
+### Added
+
+- *(os)* say in pedalboard-report which GPU drives the display and when the fallback is on ([#290](https://github.com/Siryu6/OpenRig/pull/290))
+
+### Fixed
+
+- *(os)* Intel graphics on x86_64 with the real-time kernel ([#289](https://github.com/Siryu6/OpenRig/pull/289))
+- *(os)* build the app after fontconfig and mesa3d it links ([#286](https://github.com/Siryu6/OpenRig/pull/286))
+- use post-quantum hybrid key exchange for HTTPS ([#285](https://github.com/Siryu6/OpenRig/pull/285))
+
+### Other
+
+- add the OpenRig logo in SVG and PNG under brand/ ([#284](https://github.com/Siryu6/OpenRig/pull/284))
+
+## [0.22.2](https://github.com/Siryu6/OpenRig/compare/v0.22.1...v0.22.2) - 2026-12-01
+
+### Fixed
+
+- *(rigs)* leave out the Pi's headphone and HDMI outputs on newer kernels ([#281](https://github.com/Siryu6/OpenRig/pull/281))
+
+### Other
+
+- *(rigs)* one prefix list for the ALSA drivers left out ([#283](https://github.com/Siryu6/OpenRig/pull/283))
+
+## [0.22.1](https://github.com/Siryu6/OpenRig/compare/v0.22.0...v0.22.1) - 2026-11-30
+
+### Fixed
+
+- *(rigs)* detect the official Raspberry Pi Touch Displays ([#279](https://github.com/Siryu6/OpenRig/pull/279))
+
+## [0.22.0](https://github.com/Siryu6/OpenRig/compare/v0.21.1...v0.22.0) - 2026-11-30
+
+### Added
+
+- openrig.eu account in Settings, with your board's hardware ([#276](https://github.com/Siryu6/OpenRig/pull/276))
+
+### Fixed
+
+- *(rigs)* word the board result for a site that always makes the board ([#278](https://github.com/Siryu6/OpenRig/pull/278))
+
+## [0.21.1](https://github.com/Siryu6/OpenRig/compare/v0.21.0...v0.21.1) - 2026-11-30
+
+### Fixed
+
+- *(build)* update NeuralAudio so it builds with CMake 4.5 ([#273](https://github.com/Siryu6/OpenRig/pull/273))
+
+### Other
+
+- *(ui)* one text dialog for every name and password entry ([#269](https://github.com/Siryu6/OpenRig/pull/269))
+- *(editor)* block settings wiring in its own module ([#270](https://github.com/Siryu6/OpenRig/pull/270))
+- *(backup)* one rule for what a restore takes, leaves out or refuses ([#271](https://github.com/Siryu6/OpenRig/pull/271))
+
+## [0.21.0](https://github.com/Siryu6/OpenRig/compare/v0.20.1...v0.21.0) - 2026-11-30
+
+### Added
+
+- *(browser)* favorite effects on the Add effect page ([#267](https://github.com/Siryu6/OpenRig/pull/267))
+- *(routing)* named EQ profiles for the output EQ ([#265](https://github.com/Siryu6/OpenRig/pull/265))
+- *(scenes)* keep or discard scene edits when leaving a scene ([#262](https://github.com/Siryu6/OpenRig/pull/262))
+- *(rack)* add a new block right after the selected one ([#266](https://github.com/Siryu6/OpenRig/pull/266))
+- *(editor)* save and load block settings under a name ([#264](https://github.com/Siryu6/OpenRig/pull/264))
+
+### Fixed
+
+- *(ui)* open the on-screen keyboard with the caret after the text ([#260](https://github.com/Siryu6/OpenRig/pull/260))
+- *(backup)* restore a backup from a newer version, leaving out the files it does not know ([#261](https://github.com/Siryu6/OpenRig/pull/261))
+- *(scenes)* keep the preset tempo when recalling a scene ([#259](https://github.com/Siryu6/OpenRig/pull/259))
+
+### Other
+
+- *(backup)* use made-up file names for the newer-version backup ([#268](https://github.com/Siryu6/OpenRig/pull/268))
+
+## [0.20.1](https://github.com/Siryu6/OpenRig/compare/v0.20.0...v0.20.1) - 2026-11-30
+
+### Fixed
+
+- *(os)* keep long log messages whole in /var/log/messages ([#252](https://github.com/Siryu6/OpenRig/pull/252))
+- *(nam)* load models saved as UTF-16 and say why a file cannot load ([#251](https://github.com/Siryu6/OpenRig/pull/251))
+
 ## [0.20.0](https://github.com/Siryu6/OpenRig/compare/v0.19.0...v0.20.0) - 2026-11-20
 
 ### Added

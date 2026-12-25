@@ -1,7 +1,7 @@
 import { Theme } from "../theme.slint";
 import { PresetInfo } from "../types.slint";
 import { Badge, Button, EmptyState, FocusHighlight, SectionHeader, Segmented } from "../components/controls.slint";
-import { VirtualKeyboard } from "../components/virtual_keyboard.slint";
+import { TextDialog } from "../components/text_dialog.slint";
 import { Rigs, RigsPanel } from "rigs_view.slint";
 
 export { PresetInfo }
@@ -12,6 +12,7 @@ export component PresetManager inherits Rectangle {
     in property <[PresetInfo]> presets: [];
     in property <string> current-preset-name: "Default";
     in property <string> current-preset-id: ""; // empty: unsaved
+    in property <bool> modified: true;          // saving would change it
     in property <int> focused: -1;                // the encoder's preset
 
     callback preset-selected(string); // preset id
@@ -73,11 +74,13 @@ export component PresetManager inherits Rectangle {
                     Rigs.opened();
                 }
             }
+            // Lit when there is something to save
             if root.current-preset-id != "": Button {
                 horizontal-stretch: 0;
                 icon: "save";
                 text: "Save";
                 variant: "primary";
+                enabled: root.modified;
                 clicked => {
                     root.update-preset();
                 }
@@ -230,48 +233,19 @@ export component PresetManager inherits Rectangle {
     }
 
     // Save dialog: title + keyboard
-    if root.show-save-dialog: Rectangle {
-        background: Theme.scrim;
-        TouchArea { }
-
-        VerticalLayout {
-            Rectangle {
-                vertical-stretch: 1;
-                background: Theme.panel;
-                VerticalLayout {
-                    alignment: center;
-                    padding-left: Theme.space-lg;
-                    spacing: 2px;
-                    Text {
-                        text: "Save preset";
-                        color: Theme.text-primary;
-                        font-size: Theme.font-headline;
-                        font-weight: Theme.weight-bold;
-                    }
-                    Text {
-                        text: "Saves the current chain as a new preset.";
-                        color: Theme.text-secondary;
-                        font-size: Theme.font-small;
-                    }
-                }
+    if root.show-save-dialog: TextDialog {
+        title: "Save preset";
+        hint: "Saves the current chain as a new preset.";
+        placeholder: "Preset name";
+        text <=> root.save-preset-name;
+        submit(name) => {
+            if (name != "") {
+                root.save-preset(name);
             }
-            VirtualKeyboard {
-                current-text: root.save-preset-name;
-                placeholder: "Preset name";
-                submit-label: "Save";
-                text-changed(t) => {
-                    root.save-preset-name = t;
-                }
-                submit => {
-                    if (root.save-preset-name != "") {
-                        root.save-preset(root.save-preset-name);
-                    }
-                    root.show-save-dialog = false;
-                }
-                cancel => {
-                    root.show-save-dialog = false;
-                }
-            }
+            root.show-save-dialog = false;
+        }
+        cancel => {
+            root.show-save-dialog = false;
         }
     }
 

@@ -1,4 +1,5 @@
 pub mod atom;
+pub mod bundled;
 pub mod chain;
 pub mod control_map;
 pub mod dsp;
@@ -7,10 +8,15 @@ pub mod eq_curve;
 pub mod faceplate;
 pub mod guard;
 pub mod instance;
+pub mod interface_level;
 pub mod ir;
+pub mod lv2_dir;
 #[cfg(feature = "lv2")]
 pub mod lv2_features;
 pub mod lv2_host;
+#[cfg(feature = "lv2")]
+pub mod lv2_state;
+pub mod lv2_state_dir;
 #[cfg(feature = "lv2")]
 pub mod lv2_worker;
 #[cfg(feature = "nam")]

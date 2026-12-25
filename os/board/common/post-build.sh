@@ -15,9 +15,13 @@ mkdir -p "$TARGET/boot" "$TARGET/data" "$TARGET/media" "$TARGET/root/.ssh" \
 # (DHCP and DNS on 10.42.0.1), not as a system service
 rm -f "$TARGET/etc/init.d/S80dnsmasq"
 
-# avahi-daemon only runs with Network MIDI, started by
-# /usr/libexec/pedalboard/network-midi
+# avahi-daemon only runs with the remote control or Network MIDI, started
+# by /usr/libexec/pedalboard/mdns
 rm -f "$TARGET/etc/init.d/S50avahi-daemon"
+
+# The host name is the pedal's own name, chosen at boot by
+# /etc/init.d/S11name (the root filesystem is read-only)
+ln -sf /run/pedalboard/hostname "$TARGET/etc/hostname"
 
 # Updates are accepted when signed with this build's key (update-keys.sh)
 # shellcheck source=update-keys.sh
@@ -45,21 +49,8 @@ done <<PACKAGES
 BR2_PACKAGE_RTPMIDID /usr/bin/rtpmidid
 PACKAGES
 
-# Fingerprint of the system without the app: Buildroot's version, the
-# board's configuration and the pedalboard tree (scripts, overlays, kernel
-# fragments, packages, the libraries the app's package selects) except the
-# app's build recipe. An app built for one system runs on every system with
-# the same OS_ID, so an update between them only replaces the app
-# (docs/OS.md, "Updates").
-os_id=$(
-	cd "$OS_DIR"
-	{
-		grep -E '^BR_(VERSION|SHA256) ' Makefile
-		sha256sum "configs/$(basename "$defconfig")"
-		find board package Config.in external.desc external.mk -type f \
-			! -path 'package/pedalboard/pedalboard.mk' | LC_ALL=C sort | xargs sha256sum
-	} | sha256sum | cut -c1-16
-)
+# Fingerprint of the system without the app (os/os-id.sh)
+os_id=$("$OS_DIR/os-id.sh" "$board")
 
 cat >"$TARGET/etc/pedalboard-release" <<RELEASE
 NAME="Pedalboard OS"

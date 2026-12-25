@@ -138,12 +138,14 @@ struct Shared {
 }
 
 fn router(state: Shared) -> Router {
-    Router::new()
-        .route("/", get(web::index))
-        .route("/app.js", get(web::script))
-        .route("/app.css", get(web::style))
-        .route("/icon.svg", get(web::icon))
-        .route("/manifest.webmanifest", get(web::manifest))
+    let files = web::FILES.iter().fold(Router::new(), |router, file| {
+        let (content_type, body) = (file.content_type, file.body);
+        router.route(
+            file.path,
+            get(move || async move { ([(header::CONTENT_TYPE, content_type)], body) }),
+        )
+    });
+    files
         .route("/api/session", get(session))
         .route("/api/login", post(login))
         .route("/api/logout", post(logout))
@@ -203,10 +205,15 @@ async fn guard(
             return plain(StatusCode::FORBIDDEN, "Forbidden");
         }
     }
+    // The icons may be loaded by the page opened at another address of the
+    // pedal: it checks that the pedal's name works from the phone
+    let icon = request.uri().path().starts_with("/icon-");
     let mut response = next.run(request).await;
     let h = response.headers_mut();
+    let by_name = state.remote.url().unwrap_or_default();
     let csp = format!(
-        "default-src 'self'; connect-src 'self' ws://{host} wss://{host}; img-src 'self' data: blob:; \
+        "default-src 'self'; connect-src 'self' ws://{host} wss://{host}; \
+         img-src 'self' data: blob: {by_name}; \
          style-src 'self'; script-src 'self'; object-src 'none'; frame-ancestors 'none'; \
          base-uri 'none'; form-action 'self'"
     );
@@ -229,7 +236,7 @@ async fn guard(
     );
     h.insert(
         "Cross-Origin-Resource-Policy",
-        HeaderValue::from_static("same-origin"),
+        HeaderValue::from_static(if icon { "cross-origin" } else { "same-origin" }),
     );
     response
 }
@@ -252,7 +259,14 @@ fn signed_in(state: &Shared, headers: &HeaderMap) -> bool {
 }
 
 async fn session(State(state): State<Shared>, headers: HeaderMap) -> Response {
-    Json(serde_json::json!({ "signed_in": signed_in(&state, &headers) })).into_response()
+    // The name is announced over mDNS anyway: the page offers it before
+    // signing in, so the phone app is added with the address that stays
+    Json(serde_json::json!({
+        "signed_in": signed_in(&state, &headers),
+        "name": state.remote.name(),
+        "url": state.remote.url(),
+    }))
+    .into_response()
 }
 
 #[derive(serde::Deserialize)]
@@ -350,6 +364,8 @@ async fn status(State(state): State<Shared>, headers: HeaderMap) -> Response {
     let status = state.remote.status();
     Json(serde_json::json!({
         "version": status.version,
+        "name": state.remote.name(),
+        "url": state.remote.url(),
         "editor": status.editor,
         "port": status.port,
         "clients": state.remote.clients(),
@@ -573,6 +589,7 @@ impl Client {
                 on,
                 width,
                 height,
+                scale,
                 acks,
             } => {
                 if on {
@@ -580,7 +597,14 @@ impl Client {
                 }
                 self.set_stream(remote, on);
                 if on && width > 0 && height > 0 {
-                    self.handle_command(remote, Command::Resize { width, height });
+                    self.handle_command(
+                        remote,
+                        Command::Resize {
+                            width,
+                            height,
+                            scale,
+                        },
+                    );
                 }
             }
             ClientMessage::Command(command) => self.handle_command(remote, command),
@@ -598,8 +622,17 @@ impl Client {
         {
             return;
         }
-        if let Command::Resize { width, height } = command {
-            remote.request_size(width, height);
+        if let Command::Resize {
+            width,
+            height,
+            scale,
+        } = command
+        {
+            remote.request_size(frames::WindowSize {
+                width,
+                height,
+                scale,
+            });
             return;
         }
         match command.knob() {
@@ -773,7 +806,14 @@ mod tests {
         );
         assert!(remote.stream_wanted());
         let requests = remote.take_requests();
-        assert_eq!(requests.size, Some((800, 480)));
+        let size = |width, height, scale| {
+            Some(frames::WindowSize {
+                width,
+                height,
+                scale,
+            })
+        };
+        assert_eq!(requests.size, size(800, 480, 1.0));
         assert!(requests.keyframe);
         // A resize: the new size, the whole window goes because it is new
         client.handle(
@@ -781,7 +821,21 @@ mod tests {
             r#"{"type":"resize","width":1024,"height":600}"#,
             now,
         );
-        assert_eq!(remote.take_requests().size, Some((1024, 600)));
+        assert_eq!(remote.take_requests().size, size(1024, 600, 1.0));
+        // A phone (3 device pixels for one): drawn larger, within the
+        // largest picture
+        client.handle(
+            &remote,
+            r#"{"type":"resize","width":900,"height":480,"scale":2}"#,
+            now,
+        );
+        assert_eq!(remote.take_requests().size, size(900, 480, 2.0));
+        client.handle(
+            &remote,
+            r#"{"type":"resize","width":1440,"height":800,"scale":2}"#,
+            now,
+        );
+        assert_eq!(remote.take_requests().size, size(1440, 800, 1.41));
         client.handle(
             &remote,
             r#"{"type":"pointer","kind":"down","x":1,"y":1}"#,
@@ -974,18 +1028,27 @@ mod tests {
         assert!(get("/api/backup", &host, "").starts_with("HTTP/1.1 401"));
         let _ = std::fs::create_dir_all(dir.join("presets"));
         let _ = std::fs::write(dir.join("presets").join("Lead.json"), "{}");
-        let download = {
+        // The body is gzip: read as bytes
+        let download = |path: &str| {
             use std::io::{Read, Write};
             let mut out = Vec::new();
             if let Ok(mut stream) = std::net::TcpStream::connect(("127.0.0.1", port)) {
                 let _ = stream.write_all(
-                    format!("GET /api/backup HTTP/1.1\r\nHost: {host}\r\n{with_cookie}Connection: close\r\n\r\n")
+                    format!("GET {path} HTTP/1.1\r\nHost: {host}\r\n{with_cookie}Connection: close\r\n\r\n")
                         .as_bytes(),
                 );
                 let _ = stream.read_to_end(&mut out);
             }
             out
         };
+        // The link of the page's "Include models and plugins" box
+        let full = download("/api/backup?full=true");
+        assert!(
+            full.starts_with(b"HTTP/1.1 200"),
+            "{}",
+            String::from_utf8_lossy(&full[..full.len().min(400)])
+        );
+        let download = download("/api/backup");
         let head = String::from_utf8_lossy(&download[..download.len().min(400)]).to_string();
         assert!(head.starts_with("HTTP/1.1 200"), "{head}");
         assert!(
@@ -1048,5 +1111,72 @@ mod tests {
         assert!(get("/api/status", &host, &with_cookie).starts_with("HTTP/1.1 401"));
         drop(server);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Every built-in file through the router, with the guard: a route
+    /// lost on the way (or a wrong content type) fails here
+    #[test]
+    fn every_web_file_is_served() {
+        use axum::extract::connect_info::MockConnectInfo;
+        use tower::ServiceExt;
+
+        let (remote, dir, _) = remote();
+        let shared = Shared {
+            remote,
+            hashing: Arc::new(Semaphore::new(1)),
+        };
+        let app = router(shared).layer(MockConnectInfo(SocketAddr::from(([127, 0, 0, 1], 5000))));
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        assert!(!web::FILES.is_empty());
+        for file in web::FILES {
+            let request = Request::builder()
+                .uri(file.path)
+                .header(header::HOST, "127.0.0.1:8080")
+                .body(axum::body::Body::empty())
+                .expect("request");
+            let (status, content_type, body) = runtime.block_on(async {
+                let response = app.clone().oneshot(request).await.expect("response");
+                let status = response.status();
+                let content_type = response
+                    .headers()
+                    .get(header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or_default()
+                    .to_string();
+                let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .expect("body");
+                (status, content_type, body)
+            });
+            assert_eq!(status, StatusCode::OK, "{}", file.path);
+            assert_eq!(content_type, file.content_type, "{}", file.path);
+            assert!(body.as_ref() == file.body, "{}: other bytes", file.path);
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Every file of web/ is in the table (icons.sh only makes the PNGs)
+    #[test]
+    fn every_file_of_web_is_listed() {
+        let web_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("web");
+        let entries = std::fs::read_dir(&web_dir).expect("web/");
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.ends_with(".sh") {
+                continue;
+            }
+            let path = if name == "index.html" {
+                "/".to_string()
+            } else {
+                format!("/{name}")
+            };
+            assert!(
+                web::FILES.iter().any(|f| f.path == path),
+                "web/{name} is not in web::FILES"
+            );
+        }
     }
 }

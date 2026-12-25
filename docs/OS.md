@@ -20,6 +20,31 @@ about 1.8 times faster than with the baseline instruction set.
 Kernel fixes taken from newer Raspberry Pi kernels go in `os/board/rpi5/patches`
 (why each one is there: its README).
 
+On x86_64, the Intel graphics driver (i915) is not allowed on a
+`PREEMPT_RT` kernel in mainline: the image carries the PREEMPT_RT patch
+set's i915 patches (`os/board/x86_64/patches`, see its README). i915 is a
+module, loaded by udev once the root file system is mounted, so it finds
+its firmware (GuC, HuC, DMC). Until then, and for good on a GPU the image
+has no driver for (AMD, a future Intel), `simpledrm` drives the
+firmware's framebuffer: the splash and the UI still show, at the
+resolution the firmware chose, and the UI renders on the CPU (llvmpipe),
+which leaves less of it for the audio.
+
+Network on x86_64: the kernel fragment lists each Wi-Fi chip, not only
+its family (`CONFIG_RTW88` alone builds no driver): Intel (DVM, MVM, MLD),
+Realtek (rtw89, rtw88, rtlwifi, rtl8xxxu, rtl8187), MediaTek and Ralink
+(mt76, rt2800), Qualcomm Atheros (ath9k, ath10k, ath11k, ath12k,
+carl9170), built into the PC (PCIe) or plugged in (USB), plus Ethernet
+(r8169, e1000/e1000e, igb, igc) and USB Ethernet adapters (r8152,
+ax88179, CDC ECM/NCM). Their firmware comes from
+`pedalboard_x86_64_defconfig`, and from `os/external.mk` for the files
+Buildroot has no option for. Broadcom and Marvell cards are not covered.
+When adding a chip, add its option to `os/board/x86_64/linux.fragment`
+and its firmware in the same change. Right after configuring the kernel,
+the build checks that every option of the kernel fragments made it into
+the configuration (`os/board/common/check-kernel-config.sh`) and stops if
+one was dropped.
+
 ## Build
 
 On Linux, with Buildroot's
@@ -36,7 +61,7 @@ system as an update (see [Updates](#updates)).
 
 The first run downloads Buildroot (pinned, checked by sha256) into
 `os/.cache`, then every source into `os/.cache/dl`. A first build takes about
-20 GB of disk and one to two hours (the x86_64 image also builds LLVM, for
+20 GB of disk and one to three hours (the x86_64 image also builds LLVM, for
 the Intel graphics driver); later ones reuse what is built.
 
 On macOS, Windows (WSL 2) or a Linux without the requirements, build in a
@@ -49,7 +74,8 @@ make -C os docker-rpi5               # Podman: make -C os DOCKER=podman docker-r
 
 Other targets, for one board: `make -C os rpi5-menuconfig`,
 `rpi5-linux-menuconfig`, `rpi5-pedalboard-rebuild rpi5` (rebuild the app,
-then the image), `rpi5-clean`. `make -C os help` lists them.
+then the image), `app-rpi5` (the app alone, see
+[Try an app change](#try-an-app-change)), `rpi5-clean`. `make -C os help` lists them.
 
 The app is built with `--no-default-features --features
 kms,headless,lv2,nam,tone3000,midi,splash,update,store,rigs-online,remote` (plus
@@ -60,6 +86,14 @@ the app's `rust-version`. Update the lockfile with `cargo update
 --ignore-rust-version` and build with rustc 1.99: plain `cargo update` takes
 the lowest `rust-version` of the workspace (1.80, the shared
 `crates/openrig-rig`) and would pick old versions of many crates.
+Buildroot builds every Rust package with the release profile its own
+options give (`opt-level` 2 from `BR2_OPTIMIZE_2`, no LTO), over
+`Cargo.toml`; `pedalboard.mk` sets the app back to `opt-level` 3, still
+without LTO. Measured on x86_64 (thread CPU time, same machine): opt-level
+3 encodes the remote's PNG frames about 3x faster (855 µs to 287 µs for
+1024x600) and leaves the audio path as it was (the NAM C++ is `-O3`
+anyway); thin LTO added nothing measurable and 8 MB to the binary, fat LTO
+nothing either and doubled the app's link time.
 Slint's KMS backend is a patched copy in `third_party/` (see its
 `PATCHED.md`): it could not display on drivers without framebuffer
 modifiers (virtio-gpu in QEMU), and touch did not turn with the screen.
@@ -80,22 +114,51 @@ image in `os/output/x86_64/qemu`, with a root shell on the serial console
 (`serial.sock`, logged to `serial.log`) and QMP on `qmp.sock`; delete
 `disk.img` there to start again from a first boot (the keys are only copied
 then). `QEMU_SCREEN=1024x600` sets
-the display size. The copy's JACK buffer is
+the display size. `QEMU_GPU=std` swaps virtio-gpu for a plain VGA card the
+image has no driver for, to check the `simpledrm` fallback, and
+`QEMU_GPU=none` boots with no display at all (no VNC), as a pedal without a
+screen: the app runs headless and only the web remote shows it. The copy's JACK buffer is
 1024 x 3: QEMU's sound card cannot keep up with 128 x 2.
+
+### Try an app change
+
+Once an image is built and running (in QEMU, or on a pedalboard flashed
+with it), an app change does not need a new image: build the app alone and
+install it as an app update (see [Updates](#updates)):
+
+```bash
+make -C os app-x86_64              # or docker-app-x86_64, app-rpi5
+make -C os install-app-x86_64      # the QEMU VM
+make -C os install-app-rpi5 PEDAL=root@openrig-1a2b.local
+```
+
+`app-<board>` builds the app again, then `images/app.raucb` for the system
+of the last image build; nothing else of the image is touched. A one-line
+change takes about two minutes on x86_64, against five to six for
+`x86_64-pedalboard-rebuild x86_64` and a new image. `install-app-<board>`
+sends the bundle over SSH (`SSH="ssh -i key"` for another key), installs it
+and restarts the app, which then runs the new build as a trial, like any app
+update.
+
+The app is built incrementally there (images and releases are not): going
+from one to the other compiles every crate again, once, and a later image
+build takes this app as it is until `x86_64-pedalboard-rebuild`. The
+pedalboard must run the same system (`OS_ID`) as the last image build and
+trust its update key: after a change under `os/board` or `os/package`,
+build and install the image again.
 
 ## Flash
 
-Release images are on the [releases page](https://github.com/Siryu6/OpenRig/releases)
-(`openrig-os-<version>-rpi5.img.xz`, `…-x86_64.img.xz`; the tools below
-take them compressed). Write the image to a micro SD card (Pi) or a USB stick / SSD (mini PC) with
-[Raspberry Pi Imager](https://www.raspberrypi.com/software/) ("Use custom"),
-[balenaEtcher](https://etcher.balena.io), or `dd`:
+Installing a release image, on a Pi or a mini PC, is in the user guide:
+[Raspberry Pi 5](https://docs.openrig.eu/getting-started/raspberry-pi/),
+[mini PC](https://docs.openrig.eu/getting-started/mini-pc/). A local build
+is written the same way, for instance:
 
 ```bash
 sudo dd if=os/output/rpi5/images/sdcard.img of=/dev/sdX bs=4M conv=fsync status=progress
 ```
 
-The mini PC boots it in UEFI mode; turn Secure Boot off.
+The mini PC boots it in UEFI mode, with Secure Boot off.
 
 ## Settings
 
@@ -108,7 +171,8 @@ The first partition (FAT, readable from any computer) holds
 | `sample_rate` | `48000` | Hz |
 | `period`, `periods` | `128`, `2` | JACK buffer: 128 × 2 at 48 kHz adds about 5 ms each way |
 | `display_rotation` | `0` | 0, 90, 180 or 270 (clockwise; touch turns too) |
-| `display` | `auto` | Where the UI is: `auto` (the touchscreen; the remote control when there is none and a password is set), `screen` or `remote` |
+| `display_zoom` | `100` | Size of the whole UI in percent, 100 to 300. Brought down to what leaves the UI 800 x 480 of its own pixels: 125 on 1024 x 600, 150 on 1280 x 720, no zoom on 800 x 480. Also in Settings → Audio & system → Screen zoom, applied at once |
+| `display` | `auto` | Where the UI is: `auto` (any connected display, touch or not; headless when none is connected), `screen`, or `remote` (headless: the UI runs offscreen and is streamed to the Editor in the browser). A display that cannot be opened makes the app run headless, never stop |
 | `wifi_country` | empty | Two letters (`FR`, `US`…): the Wi-Fi channels allowed there |
 | `keyboard_layout` | `us` | Layout of a USB keyboard, xkb names: `us`, `fr`, `de`, `gb`, `ch`… |
 | `remote_password` | empty (off) | Remote control password, 8 to 63 characters, also the hotspot's key; `off` turns it off |
@@ -167,7 +231,7 @@ data partition:
 |---|---|---|---|
 | 1, FAT `PEDALBOARD` | 1, FAT (EFI) `PEDALBOARD` | `/boot`, read-only | `pedalboard.txt`, `authorized_keys`, the slot to start (`autoboot.txt` / GRUB's `grubenv`) |
 | 2, 3, FAT `SYSTEM` | | | Firmware and kernel of slots A and B |
-| 4, 5, ext4 | 2, 3, ext4 | `/`, read-only | System of slots A and B (1 GB partitions, 512 MB file systems, the kernel in `/boot` on x86_64): never written while running, so a power cut cannot damage it |
+| 4, 5, ext4 | 2, 3, ext4 | `/`, read-only | System of slots A and B (1 GB partitions, 512 MB file systems on the Pi and 768 MB on x86_64, the kernel in `/boot` on x86_64): never written while running, so a power cut cannot damage it |
 | 6, ext4 | 4, ext4 | `/data` | Created on first boot over the rest of the disk |
 
 System B and the data partition are created on first boot.
@@ -248,19 +312,73 @@ restarts two services:
   the audio, keeping the session. Menu ⋮ → Power off switches the board
   off (or restarts it) cleanly: the app saves the session and quits, then
   its launcher runs `poweroff` / `reboot` as root. An update being tried
-  is kept first, and Restart also starts an installed update. On a Pi 5,
-  its power button starts it again.
+  is kept first, and Restart also starts an installed update. A short
+  press on the computer's power button (a mini PC's ACPI button, the Pi 5's
+  button) does the same as Power off: the app reads the input devices that
+  have a power key (its user is in `input`), no acpid is needed. On a Pi 5,
+  its power button starts it again, and holding it still cuts the power.
+  Before starting the app, the launcher loads the ALSA sequencer (MIDI)
+  and opens `/dev/snd/seq` to the `audio` group itself
+  (`/usr/libexec/pedalboard/alsa-seq`, also run before rtpmidid): the
+  kernel creates it for root only and udev fixes that about a second later,
+  too late for an app opening it at once.
 
 NetworkManager (Wi-Fi, Ethernet), chrony (time) and dropbear (SSH) run as
 well, with what they need (udev, syslog, D-Bus); nothing else by default.
 
-Network MIDI (off by default, Settings → MIDI, see [MIDI.md](MIDI.md#network-midi))
-adds two, started by `/usr/libexec/pedalboard/network-midi` from inittab
-(respawned) only while it is on:
+### Mixer settings
 
-- **avahi-daemon**, mDNS on the wired and Wi-Fi interfaces (UDP 5353), to
-  announce the session (`_apple-midi._udp`). No host info, no workstation
-  service, no wide-area, no reflector, no avahi-autoipd.
+A sound card's mixer (its inputs, routing and gains) starts with the
+driver's defaults, and some codecs route nothing then: JACK times out on
+the card (`ALSA: poll time out` in the log). So when a card appears, before
+jackd starts at boot or when it is plugged in, a udev rule runs
+`/usr/libexec/pedalboard/mixer restore`, which applies, in this order:
+
+1. the settings saved for that card in `/var/lib/alsa/asound.state` (on
+   `/data`);
+2. the image's default for the card, in `/usr/share/pedalboard/alsa/`.
+   The Raspberry Pi Codec Zero (card `Zero`, or `IQaudIOCODEC` for the
+   IQaudIO board) gets AUX IN as the input and the headphone jack as the
+   output, from Raspberry Pi's
+   [Pi-Codec](https://github.com/raspberrypi/Pi-Codec) states;
+3. otherwise the driver's defaults stay, as before.
+
+Settings changed over SSH (`amixer`) are saved at power off
+(`/etc/init.d/S02mixer`), for the changed cards only: a card left alone
+keeps following the image's default, which an update can improve. After a
+power cut nothing is saved: run `alsactl store` to save every card at
+once. Removing `/var/lib/alsa/asound.state` goes back to the defaults at
+the next boot. A default for another card is one more `.state` file in
+`os/board/common/rootfs-overlay/usr/share/pedalboard/alsa/`
+(`alsactl -f <file> store <card>` writes one).
+
+**The pedal's name.** Each pedal has its own host name, `openrig-xxxx`,
+chosen once by `/etc/init.d/S11name` (after udev, before NetworkManager)
+and kept in `/data/pedal-id`: the end of the Wi-Fi card's address (the
+same four characters as the hotspot `OpenRig-XXXX`), else of the wired
+card's, else random. A new network card or address does not change it;
+recreating `/data` may. `/etc/hostname` links to
+`/run/pedalboard/hostname`, which that script writes, together with
+`/run/pedalboard/hosts` for the hotspot's DNS (dnsmasq answers
+`openrig-xxxx.local` and `openrig.local` with `10.42.0.1`). Two pedals on
+one network have two names.
+
+**avahi-daemon**, started by `/usr/libexec/pedalboard/mdns` from inittab
+(respawned), runs only while the remote control (a password is set) or
+Network MIDI is on: mDNS on the wired and Wi-Fi interfaces (UDP 5353), to
+announce `openrig-xxxx.local` and the Network MIDI session
+(`_apple-midi._udp`), IPv4 only (no IPv6 address record either, even over
+IPv4): a global IPv6 address published there
+would send phones to an address the remote control refuses (it serves
+private and link-local clients). It starts again when a network card comes
+or goes.
+No host info, no workstation service, no wide-area, no reflector, no
+avahi-autoipd.
+
+Network MIDI (off by default, Settings → MIDI, see [MIDI.md](MIDI.md#network-midi))
+adds one more, started by `/usr/libexec/pedalboard/network-midi` from
+inittab (respawned) only while it is on:
+
 - **rtpmidid** 26.01 (`os/package/rtpmidid`), as user `pedalboard`: RTP-MIDI
   on UDP 5004–5005, each session an ALSA sequencer port the app listens to
   once the device is allowed. Configuration in `/etc/rtpmidid/default.ini`
@@ -274,9 +392,11 @@ adds two, started by `/usr/libexec/pedalboard/network-midi` from inittab
 
 The UI may serve the remote control ([REMOTE.md](REMOTE.md)): its launcher
 gives it `CAP_NET_BIND_SERVICE` for port 80, and nothing else. Without a
-touchscreen (`display=auto`, a remote control password, and no display or
-no touch input) the UI is drawn in memory for the remote control and the
-display keeps the boot logo. `/usr/libexec/pedalboard/hotspot`, run by init
+display (`display=auto` and no display connected), with `display=remote`,
+or when the display cannot be opened, the UI runs headless: drawn in memory
+and streamed to the remote control's Editor; a display, if any, keeps the
+boot logo. Plugged in later, a display gets the UI after an in-place
+restart (see [REMOTE.md](REMOTE.md), "When the display cannot be used"). `/usr/libexec/pedalboard/hotspot`, run by init
 as root, starts the remote control's hotspot as `remote_hotspot` says and
 writes its state to `/run/pedalboard/remote/hotspot`. NetworkManager runs
 dnsmasq for the hotspot's addresses (no dnsmasq service of its own), with no
@@ -286,9 +406,11 @@ A boot logo shows from early in the boot until the UI appears:
 `/usr/libexec/pedalboard/splash` (the `pedalboard-splash` binary), started
 by `/etc/init.d/S01splash`, draws
 `/usr/share/pedalboard/splash.png` centered on the app background, turned
-like `display_rotation`, and scaled down if it does not fit. On a Pi 5 the
-firmware's framebuffer comes first (under a second after power-on), then the
-display driver replaces it about half a second later: the splash watches
+like `display_rotation`, and scaled down if it does not fit. The
+firmware's framebuffer comes first (on a Pi 5 under a second after
+power-on; on x86_64 through `simpledrm`), then the display driver replaces
+it (about half a second later on a Pi 5; on x86_64 when udev loads the
+Intel driver, a second or two later): the splash watches
 the framebuffer for 10 s and draws the logo again on each new one. The logo
 comes from `os/board/common/splash/splash.svg`, rendered by hand (command
 in the SVG); the build does not render it again. Any PNG works. Before Linux drives the display, the screen may show its own
@@ -296,24 +418,18 @@ in the SVG); the build does not render it again. Any PNG works. Before Linux dri
 
 ## SSH and logs
 
-Put your public keys in a file named `authorized_keys` on the FAT partition
-(copied at each boot; removing the file revokes them), then connect to the
-address shown in Settings → Wi-Fi (Ethernet included):
-
-```bash
-ssh root@192.168.1.42         # the address your router gave it
-tail -f /var/log/messages     # jackd, pedalboard, storage messages
-cat /etc/pedalboard-release   # version of the image
-pedalboard-report > /tmp/report.txt   # everything a bug report needs
-```
+Logging in with a key (`authorized_keys` on the FAT partition, copied at
+each boot) and the everyday commands are in the user guide:
+[SSH and logs](https://docs.openrig.eu/help/ssh/). Behind them:
 
 syslogd keeps up to 1024 bytes of a message
 (`board/common/busybox.fragment`; BusyBox defaults to 256, which cut the
 reason off warnings about files with long paths).
 
 `pedalboard-report` gathers the versions, settings, the display (outputs
-and their modes, drivers, touch devices; on a Pi the bootloader and the
-display overlays applied), sound cards and how JACK opened them, the HAT
+and their modes, drivers, touch devices; on a PC the graphics chips with
+their PCI ids and driver, and a line when the display runs on the simpledrm
+fallback; on a Pi the bootloader and the display overlays applied), sound cards and how JACK opened them, the HAT
 and `extra.txt` (Pi), the kernel's display and audio messages, the
 footswitch and encoder pins (`hardware.json`) and the kernel's GPIO
 messages, the Wi-Fi state (networks in range and their security, the
@@ -328,50 +444,37 @@ boot does it too).
 
 ## Troubleshooting
 
-- **Black screen, nothing on SSH.** See the boot messages:
-  - Pi: edit `cmdline.txt` from a computer (on the `SYSTEM` partition in
-    use, 2 on a new card): remove `quiet loglevel=3` and add
-    `console=tty1`. Keep it on one line.
-  - x86_64: press F4 repeatedly while the PC starts (Escape works too, but
-    some PCs open their firmware setup with it), then choose
-    **Pedalboard (boot messages)**. The kernel has no text
-    console, so they are drawn on the firmware's framebuffer
-    (`earlycon=efifb`), and an error stays on screen (`panic=0`). On images
-    older than this menu, edit `EFI/BOOT/grub.cfg` on the EFI partition:
-    replace `quiet loglevel=3` with `loglevel=7 earlycon=efifb keep_bootcon`.
-  - The data partition is created on the first boot: if the disk still has
-    only 2 partitions afterwards, Linux stopped before the system started.
-- **Wrong resolution, or no picture from an HDMI screen powered by the Pi.**
-  Some small panels send no or wrong display data (EDID), or are not ready
-  when the Pi starts. Add the mode at the end of `cmdline.txt`, e.g.
-  `video=HDMI-A-1:1024x600@60D` for a 10" 1024 x 600 screen (`D` forces
-  the output on).
-- **USB devices dropping out (screen touch, audio interface).** The Pi 5
-  gives USB devices 1.6 A only with the official 27 W (5 V 5 A) supply,
-  600 mA otherwise: a screen and an audio interface both powered by the Pi
-  need it.
+The steps for users (boot messages, screen modes, power, no sound, a silent
+output) are in the user guide:
+[Troubleshooting](https://docs.openrig.eu/help/troubleshooting/). What
+lies behind them:
+
+- **Boot messages on x86_64.** The kernel has no text console, so the
+  **Pedalboard (boot messages)** entry of the boot menu (F4 or Escape)
+  draws them on the firmware's framebuffer (`earlycon=efifb`), and an error
+  stays on screen (`panic=0`). Images older than this menu keep their
+  `grub.cfg`: updates do not change the boot loader.
+- **Data partition.** It is created on the first boot: a disk that still
+  has only 2 partitions afterwards stopped before the system started.
+- **x86_64 display on `simpledrm`.** A low resolution, a sluggish UI or
+  audio dropouts on a PC with a working picture: the GPU has no driver in
+  the image, or the Intel driver failed (`dmesg | grep -iE "i915|drm"`;
+  `ls /sys/class/drm` shows `card0` driven by `simpledrm`), and the UI is
+  rendered on the CPU.
 - **Wi-Fi refuses the password.** The app logs nmcli's own message and the
   security of the network (`grep -E "nmcli|Wi-Fi" /var/log/messages`), and
   `pedalboard-report` adds what NetworkManager and wpa_supplicant said.
-  WPA2, WPA2/WPA3 and WPA3-only networks are supported since 0.12.1; set
-  `wifi_country` in `pedalboard.txt` if your network uses channels 12–13
-  or 5 GHz DFS channels.
-- **No sound.** `cat /proc/asound/cards` lists the interfaces the kernel
-  sees; set `audio_device` in `pedalboard.txt` to one of the names in
-  brackets. `tail -f /var/log/messages` shows why jackd does not start.
-- **An output stays silent while its meter moves** (multi-channel
-  interfaces and HATs). At start the app logs the interface ports it sees
-  and what it connected (`grep -E "Interface|Connected|connect" /var/log/messages`):
-  if `pedalboard:out_3 → system:playback_3` is there, the signal leaves
-  OpenRig and the silence is past JACK. `cat /proc/asound/card<card>/pcm0p/sub0/hw_params`
-  shows how many channels JACK opened the card with. Many multi-channel
-  cards and HATs have mixer controls per channel that start muted or at
-  zero: check them with `amixer -c <card> contents` (card number from
-  `cat /proc/asound/cards`). To test the card without OpenRig, free it
-  from jackd and play a test on every channel, in one line:
-  `killall jackd; speaker-test -D hw:<card> -c 8 -t wav`. Init starts
-  jackd again 2 s later; it waits for the card until the test ends
-  (Ctrl+C).
+  `wifi_country` matters for channels 12–13 and 5 GHz DFS channels.
+- **JACK times out on a sound HAT** (`ALSA: poll time out`, then
+  `Reached max retry cnt`): the codec's mixer routes nothing. Set it with
+  `amixer -c <card> sset <control> <value>`, then `alsactl store`;
+  `pedalboard-report` shows the saved cards and what `mixer` restored at
+  boot. See
+  [Mixer settings](#mixer-settings).
+- **A silent output.** `cat /proc/asound/card<card>/pcm0p/sub0/hw_params`
+  shows how many channels JACK opened the card with. After
+  `killall jackd; speaker-test …`, init starts jackd again 2 s later and
+  it waits for the card until the test ends.
 
 ## Updates
 
@@ -396,7 +499,8 @@ Each image records in `/etc/pedalboard-release` its version, the app's
 (`APP_VERSION`), its board and `OS_ID`: a fingerprint of everything in the
 system but the app (Buildroot's version, the board's defconfig, and every
 file of `os/board`, `os/package` but `package/pedalboard/pedalboard.mk`,
-and the external tree; computed by `board/common/post-build.sh`). Two
+and the external tree; computed by `os/os-id.sh <board>`, which
+`board/common/post-build.sh` calls). Two
 releases with the same `OS_ID` have the same system, so the app alone can
 go from one to the other. A change in the system, including a library the
 app's package selects (`package/pedalboard/Config.in`), changes the
@@ -404,8 +508,9 @@ app's package selects (`package/pedalboard/Config.in`), changes the
 nothing to remember.
 
 Each build makes two signed bundles in `images/` (`board/common/make-bundle.sh`):
-`update.raucb`, the whole system, and `app.raucb`, the app alone with the
-`OS_ID` it was built for. A release publishes per board
+`update.raucb`, the whole system, and `app.raucb`, the app alone (with the
+plugins bundled with it, see [LV2 plugins](#lv2-plugins)) and the `OS_ID`
+it was built for. A release publishes per board
 (`os/release-assets.sh`):
 
 | File | |
@@ -433,9 +538,10 @@ its signature with RAUC like any update:
 - a **system update** (`pedalboard-update install`) is written to the
   other slot and tried at the next restart (below);
 - an **app update** (`pedalboard-update install-app`) is extracted to
-  `/data/app/<version>`, refused if its `OS_ID` is not the system's, and
-  tried at the next start of the app: the UI launcher
-  (`/usr/libexec/pedalboard/ui`) runs it instead of `/usr/bin/pedalboard`.
+  `/data/app/<version>` (the binary, and its bundled plugins in `lv2/`),
+  refused if its `OS_ID` is not the system's, and tried at the next start
+  of the app: the UI launcher (`/usr/libexec/pedalboard/ui`) runs it
+  instead of `/usr/bin/pedalboard`.
 
 The app tried is kept once it has run 30 seconds and still responds (it
 writes `/run/pedalboard/app/alive` again every second; the launcher removes
@@ -498,6 +604,21 @@ repository secrets `OS_UPDATE_KEY` and `OS_UPDATE_CERT` (the contents of
 than sign with a new key. An image built locally with another key only
 takes updates from GitHub after flashing a release image once.
 
+A release whose system did not change builds the app alone. After a full
+build, the workflow prunes the board's output (`os/prune-output.sh`: host
+tools, staging and target trees and images stay, package build directories
+keep only Buildroot's stamps) and caches it under the `OS_ID`, the hash of
+`os/Makefile` (Buildroot's Rust) and of the app's recipe
+(`package/pedalboard/pedalboard.mk`). The next release with the same key
+restores it, dates the checked-out `os/` files (and Buildroot) back to
+2000 so that Buildroot does not take them for changes newer than its stamps
+(it would configure BusyBox and the kernel again, whose sources are pruned),
+runs `make <board>-pedalboard-dirclean`, then `make <board>`:
+the app, the root filesystem, post-build (version, `OS_ID`) and the images,
+about 15 minutes instead of one hour or more. If that fails, the same job
+builds everything. A cache unused for 7 days is gone, and the next release
+builds everything again.
+
 What an update does not change: the partitions, the Raspberry Pi
 EEPROM bootloader, and on x86_64 GRUB and `grub.cfg` (on the EFI
 partition). The Pi's boot partition, `config.txt` included, is part of
@@ -505,9 +626,33 @@ the slot.
 
 ## LV2 plugins
 
-The image ships no LV2 plugins: the NAM, cabinet (IR) and built-in blocks
-work out of the box. The Store page installs plugins of the OpenRig catalog
-into `/data/pedalboard/lv2` (see [STORE.md](STORE.md)). Bundles copied there
+The image ships OpenRig FX, the in-house LV2 effects
+([openrig-fx](https://github.com/Siryu6/openrig-fx)), with the app: a fresh
+board has drives, modulations, delays and reverbs at once, and rigs that use
+them work without the store. They are part of the app, not of the system:
+
+- The release is pinned in `os/openrig-fx.lock` (version, SHA-256 of the
+  archive per architecture). The app's package
+  (`package/pedalboard/pedalboard.mk`) runs `os/openrig-fx.sh`, which
+  downloads that archive (kept in Buildroot's download folder), checks it,
+  and copies its bundles to `/usr/lib/pedalboard/lv2` with `bundled.json`,
+  the list the app reads. No plugin is built by Buildroot.
+- `app.raucb` carries them in `lv2/` beside the binary, so an app update
+  brings the OpenRig FX of its release. Neither file counts in `OS_ID` (nor
+  in the release workflow's cache key): a new OpenRig FX release is a
+  one-line change of the lock file, shipped as an app update.
+- The app finds them by itself, beside its binary (`lv2/`, an app update)
+  or in `lib/pedalboard/lv2` of its prefix (`/usr/bin/pedalboard`); the UI
+  launcher's `LV2_PATH` does not list them. The app on a desktop has none
+  and gets them from the store.
+- A newer copy installed by the store wins, an older one is ignored, then
+  deleted once no update is on trial: the UI launcher sets
+  `PEDALBOARD_UPDATE_SETTLED=1` when `pedalboard-update settled` says so
+  (see [STORE.md](STORE.md), "Built in").
+
+The NAM, cabinet (IR) and built-in blocks work out of the box too. The Store
+page installs plugins of the OpenRig catalog into `/data/pedalboard/lv2`
+(see [STORE.md](STORE.md)). Bundles copied there
 by hand are found at the next start, or from the Store's refresh button. They must be built for the board (aarch64 on the Pi, x86_64
 on the mini PC) against a glibc no newer than the image's; the simplest way
 is to add their Buildroot package to the defconfig.
@@ -523,14 +668,16 @@ kernel and give the user real-time limits (`@audio - rtprio 95`,
 
 ## Not done yet
 
-- The x86_64 image is tested in QEMU only. The Pi 5 image runs on a Pi 5
-  (8 GB) with a Scarlett 2i2 at 128 x 2, HDMI display, Wi-Fi and Ethernet,
-  A/B updates and their rollback.
-- Updates from the pedalboard itself (Settings: download over Wi-Fi or
-  from a USB stick, then restart): for now with `pedalboard-update` over
-  SSH. Writing a whole image to the card replaces the partition table, so
-  `/data` is recreated empty: back up `/data/pedalboard` first.
-- AMD graphics on x86_64 (needs the amdgpu firmware and driver), `.local`
-  names (mDNS).
+- The x86_64 image is tested in QEMU, and by some community members on
+  their own PCs. The Pi 5 image runs on a Pi 5 (8 GB) with a Scarlett 2i2
+  at 128 x 2, HDMI display, Wi-Fi and Ethernet, A/B updates and their
+  rollback.
+- Installing an update from a USB stick: updates come over the network
+  (⋮ → Updates) or with `pedalboard-update` over SSH. Writing a whole image
+  to the card replaces the partition table, so `/data` is recreated empty:
+  make a backup first.
+- AMD graphics on x86_64 (needs the amdgpu firmware and driver; until then
+  the UI shows through `simpledrm`, rendered on the CPU), `.local` names
+  (mDNS) while both the remote control and Network MIDI are off.
 - The remote control's hotspot is not tested on hardware yet (QEMU has no
   Wi-Fi).

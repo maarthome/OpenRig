@@ -17,6 +17,38 @@ pub enum PortType {
     CVOutput,
 }
 
+/// Sample rate plugin ranges are read at until the engine gives its own
+pub const NOMINAL_SAMPLE_RATE: f32 = 48_000.0;
+
+/// `openrig:role`s (local names) of a control an expression pedal drives,
+/// heel down at its minimum and toe down at its maximum (see
+/// `state::expression`)
+pub const PEDAL_ROLES: &[&str] = &["pedalPosition"];
+
+/// A control's (min, max, default) from what the plugin states, made sane:
+/// missing bounds are 0 and 1, reversed ones swapped, the default kept
+/// inside. With `sample_rate`, the bounds were given in fractions of it
+/// (lv2:sampleRate) and come out in Hz. Hosts scale only the bounds: a
+/// default outside the fraction range (Fomp's ladder cutoff says 440) is
+/// already in Hz.
+pub fn control_range(
+    min: Option<f32>,
+    max: Option<f32>,
+    default: Option<f32>,
+    sample_rate: Option<f32>,
+) -> (f32, f32, f32) {
+    let (a, b) = (min.unwrap_or(0.0), max.unwrap_or(1.0));
+    let (mut min, mut max) = (a.min(b), a.max(b));
+    let mut default = default.unwrap_or(min);
+    if let Some(rate) = sample_rate {
+        if (min..=max).contains(&default) {
+            default *= rate;
+        }
+        (min, max) = (min * rate, max * rate);
+    }
+    (min, max, default.clamp(min, max))
+}
+
 /// Port information
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct PortInfo {
@@ -72,9 +104,15 @@ pub struct PortInfo {
     #[serde(default)]
     pub enabled: bool,
     /// Place on an OpenRig FX faceplate (`openrig:order`, from 1): read
-    /// only for trusted plugins (see [`super::faceplate`])
+    /// only for trusted plugins (see [`super::faceplate`]), set by some
+    /// built-in blocks
     #[serde(default)]
     pub order: Option<u32>,
+    /// Symbol of the control whose saved value this one takes when a
+    /// preset has none for it: a control split in two keeps the presets
+    /// saved before the split sounding the same (built-in blocks only)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_from: Option<String>,
     /// What the control means to the plugin's view (`openrig:role`, by its
     /// local name: "threshold", "delayTime"…): read only for trusted
     /// plugins, it wins over what the view infers from the name
@@ -103,6 +141,24 @@ pub struct Stream {
 }
 
 impl PortInfo {
+    /// A control input the host sets itself, never a parameter shown,
+    /// saved or learned: the bypass (lv2:enabled) and the interface input
+    /// level (see [`super::interface_level`])
+    pub fn host_driven(&self) -> bool {
+        self.port_type == PortType::ControlInput
+            && (self.enabled || super::interface_level::is_calibration_port(self))
+    }
+
+    /// A control an expression pedal drives: it states one of
+    /// [`PEDAL_ROLES`]
+    pub fn is_pedal(&self) -> bool {
+        self.port_type == PortType::ControlInput
+            && self
+                .role
+                .as_deref()
+                .is_some_and(|role| PEDAL_ROLES.contains(&role))
+    }
+
     fn audio(index: usize, symbol: &str, port_type: PortType) -> Self {
         Self {
             index,
@@ -127,6 +183,19 @@ impl PortInfo {
             default,
             ..Default::default()
         }
+    }
+
+    /// Value of a tempo port at `bpm`, in the port's own unit: one beat as
+    /// a rate or a time when the plugin asks for one, kept in its range
+    pub fn tempo_value(&self, bpm: f32) -> f32 {
+        let value = match self.unit.as_deref() {
+            Some("Hz") => bpm / 60.0,
+            Some("kHz") => bpm / 60_000.0,
+            Some("ms") => 60_000.0 / bpm,
+            Some("s") => 60.0 / bpm,
+            _ => bpm,
+        };
+        value.max(self.min).min(self.max)
     }
 }
 
@@ -226,11 +295,19 @@ pub fn file_type_extensions(types: &str) -> Vec<String> {
 
 impl PluginInfo {
     /// Control input ports, in the order they are exposed as parameters.
-    /// The lv2:enabled port is not one: the bypass drives it.
+    /// The ports the host drives are not ones (see [`PortInfo::host_driven`]).
     pub fn control_inputs(&self) -> impl Iterator<Item = &PortInfo> {
         self.ports
             .iter()
-            .filter(|p| p.port_type == PortType::ControlInput && !p.enabled)
+            .filter(|p| p.port_type == PortType::ControlInput && !p.host_driven())
+    }
+
+    /// The control taking the interface input level, if the plugin has one
+    /// (see [`super::interface_level`])
+    pub fn calibration_port(&self) -> Option<super::interface_level::CalibrationPort> {
+        self.ports
+            .iter()
+            .find_map(super::interface_level::CalibrationPort::of)
     }
 
     /// Port index of the lv2:enabled control input, if the plugin has one
@@ -247,12 +324,13 @@ impl PluginInfo {
         (count(PortType::AudioInput), count(PortType::AudioOutput))
     }
 
-    /// Positions of the parameters that follow the global tempo
-    pub fn tempo_parameters(&self) -> Vec<usize> {
+    /// Positions and values at `bpm` of the parameters that follow the
+    /// global tempo
+    pub fn tempo_values(&self, bpm: f32) -> Vec<(usize, f32)> {
         self.control_inputs()
             .enumerate()
             .filter(|(_, p)| p.tempo)
-            .map(|(i, _)| i)
+            .map(|(i, p)| (i, p.tempo_value(bpm)))
             .collect()
     }
 
@@ -277,6 +355,19 @@ impl PluginInfo {
         self.control_inputs().position(|p| p.symbol == symbol)
     }
 
+    /// Position of the parameter an expression pedal drives: the first
+    /// control stating one of [`PEDAL_ROLES`]
+    pub fn pedal_parameter(&self) -> Option<usize> {
+        self.control_inputs().position(PortInfo::is_pedal)
+    }
+
+    /// The meter (control output) stating `role`, if the plugin has one
+    pub fn meter(&self, role: &str) -> Option<&PortInfo> {
+        self.ports
+            .iter()
+            .find(|p| p.port_type == PortType::ControlOutput && p.role.as_deref() == Some(role))
+    }
+
     /// Parameter values (in order) by port symbol, as presets save them
     pub fn values_by_symbol(&self, values: &[f32]) -> SymbolValues {
         self.control_inputs()
@@ -289,24 +380,36 @@ impl PluginInfo {
     /// Parameter values (in order) from a preset: by symbol when it has
     /// them, else by position as older presets saved them. Ports the
     /// preset does not know take their default; saved symbols the plugin
-    /// no longer has are ignored. Older presets also saved the lv2:enabled
-    /// port: it still counts in their positions, and is skipped.
+    /// no longer has are ignored. Older presets also saved the ports the host
+    /// drives (lv2:enabled): they still count in their positions, and are
+    /// skipped.
     pub fn values_from_saved(
         &self,
         by_position: Option<&[f32]>,
         by_symbol: Option<&SymbolValues>,
     ) -> Vec<f32> {
         let by_position = by_position.unwrap_or(&[]);
-        self.ports
+        let controls: Vec<(usize, &PortInfo)> = self
+            .ports
             .iter()
             .filter(|p| p.port_type == PortType::ControlInput)
             .enumerate()
-            .filter(|(_, port)| !port.enabled)
-            .map(|(index, port)| match by_symbol {
-                Some(saved) if !port.symbol.is_empty() => {
-                    saved.get(&port.symbol).copied().unwrap_or(port.default)
-                }
-                _ => by_position.get(index).copied().unwrap_or(port.default),
+            .collect();
+        let saved = |index: usize, port: &PortInfo| match by_symbol {
+            Some(saved) if !port.symbol.is_empty() => saved.get(&port.symbol).copied(),
+            _ => by_position.get(index).copied(),
+        };
+        controls
+            .iter()
+            .filter(|(_, port)| !port.host_driven())
+            .map(|&(index, port)| {
+                saved(index, port)
+                    .or_else(|| {
+                        let source = port.default_from.as_deref()?;
+                        let &(at, from) = controls.iter().find(|(_, p)| p.symbol == source)?;
+                        saved(at, from)
+                    })
+                    .unwrap_or(port.default)
             })
             .collect()
     }
@@ -343,6 +446,12 @@ impl PluginCategory {
             uri if uri.contains("WaveshaperPlugin") => Self::Distortion,
             uri if uri.contains("EQPlugin") => Self::Filter,
             uri if uri.contains("FilterPlugin") => Self::Filter,
+            // Its subclasses
+            uri if uri.contains("LowpassPlugin") => Self::Filter,
+            uri if uri.contains("HighpassPlugin") => Self::Filter,
+            uri if uri.contains("BandpassPlugin") => Self::Filter,
+            uri if uri.contains("CombPlugin") => Self::Filter,
+            uri if uri.contains("AllpassPlugin") => Self::Filter,
             uri if uri.contains("ChorusPlugin") => Self::Modulation,
             uri if uri.contains("FlangerPlugin") => Self::Modulation,
             uri if uri.contains("PhaserPlugin") => Self::Modulation,
@@ -429,7 +538,7 @@ pub const IR_URI: &str = "urn:pedalboard:ir";
 pub const IR_SPACE_URI: &str = "urn:pedalboard:ir-space";
 
 /// URI of the built-in send block: copies the signal at that point to a
-/// send bus, which an output of the Routing page can play
+/// send bus, which an output of the Routing & EQ page can play
 pub const SEND_URI: &str = "urn:pedalboard:send";
 
 /// URI of the built-in return block: brings an input of the interface into
@@ -625,7 +734,7 @@ pub fn shape(uri: &str) -> &'static str {
 /// What a built-in block is for, shown in the plugin browser
 pub fn hint(uri: &str) -> &'static str {
     match uri {
-        SEND_URI => "Copies the signal here to an output of the Routing page",
+        SEND_URI => "Copies the signal here to an output of the Routing & EQ page",
         RETURN_URI => "Brings an input of the interface in here",
         _ => file_block(uri).map_or("", |b| b.hint),
     }
@@ -646,6 +755,9 @@ pub fn uses_file(uri: &str) -> bool {
 pub const NAM_QUALITY: &str = "Quality";
 /// Tone stack before (0) or after (1, the default) the model, amp blocks only
 pub const NAM_EQ_POSITION: &str = "EQ position";
+/// Input gain from the capture's level and the interface's (see
+/// `interface_level`), apart from Normalize (the output loudness)
+pub const NAM_CALIBRATE: &str = "Calibrate";
 
 /// Metadata kept next to downloaded models, never a model itself
 pub const TONE_INFO_FILE: &str = "tone.json";
@@ -726,6 +838,9 @@ pub fn builtin_plugins() -> Vec<PluginInfo> {
                 if block.tone_stack {
                     controls.push((NAM_EQ_POSITION, 0.0, 1.0, 1.0));
                 }
+                // Split from Normalize, which did both before: on by default,
+                // and presets saved before take their Normalize value
+                controls.push((NAM_CALIBRATE, 0.0, 1.0, 1.0));
                 let mut nam = demo_plugin(
                     block.uri,
                     block.name,
@@ -743,7 +858,26 @@ pub fn builtin_plugins() -> Vec<PluginInfo> {
                 }
                 nam.ports[4].toggled = true;
                 nam.ports[5].toggled = true;
+                // The editor shows Calibrate (the last control) right after
+                // Normalize; the knob strip keeps the port order, Calibrate
+                // last (a setting rarely changed while playing)
+                for (place, port) in (1..).zip(nam.ports.iter_mut().skip(2)) {
+                    port.primary = Some(place);
+                }
+                let mut shown: Vec<usize> = (2..nam.ports.len()).collect();
+                if let Some(calibrate) = shown.pop() {
+                    shown.insert(3, calibrate);
+                }
+                for (place, &i) in (1..).zip(&shown) {
+                    if let Some(port) = nam.ports.get_mut(i) {
+                        port.order = Some(place);
+                    }
+                }
                 for port in &mut nam.ports {
+                    if port.name == NAM_CALIBRATE {
+                        port.toggled = true;
+                        port.default_from = Some("normalize".to_string());
+                    }
                     let choices = match port.name.as_str() {
                         NAM_QUALITY => [("Full", QUALITY_FULL), ("Light", QUALITY_LIGHT)],
                         NAM_EQ_POSITION => [("Pre", 0.0), ("Post", 1.0)],
@@ -853,6 +987,9 @@ fn demo_plugin(
 /// as a lookahead limiter or a pitch shifter would
 pub const DEMO_LOOKAHEAD_URI: &str = "urn:pedalboard:demo:lookahead";
 
+/// Demo wah, whose pedal an expression pedal drives
+pub const DEMO_WAH_URI: &str = "urn:pedalboard:demo:wah";
+
 fn demo_plugins() -> Vec<PluginInfo> {
     let mut lookahead = demo_plugin(
         DEMO_LOOKAHEAD_URI,
@@ -902,9 +1039,22 @@ fn demo_plugins() -> Vec<PluginInfo> {
     boost.toggled = true;
     overdrive.ports.push(boost);
     overdrive.num_control_ports += 2;
+    // An expression pedal drives its Pedal control (see `PEDAL_ROLES`)
+    let mut wah = demo_plugin(
+        DEMO_WAH_URI,
+        "Demo Wah",
+        "Pedalboard",
+        PluginCategory::Filter,
+        false,
+        &[("Pedal", 0.0, 1.0, 0.5), ("Level", -12.0, 12.0, 0.0)],
+    );
+    if let Some(pedal) = wah.ports.iter_mut().find(|p| p.symbol == "pedal") {
+        pedal.role = Some(PEDAL_ROLES[0].to_string());
+    }
 
     vec![
         lookahead,
+        wah,
         demo_plugin(
             "urn:pedalboard:demo:compressor",
             "Demo Compressor",
@@ -975,6 +1125,44 @@ fn demo_plugins() -> Vec<PluginInfo> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ranges_in_fractions_of_the_sample_rate_come_out_in_hz() {
+        // Fomp's ladder: bounds in fractions, the default already in Hz
+        let (min, max, default) =
+            control_range(Some(3.1e-5), Some(0.5), Some(440.0), Some(48_000.0));
+        assert!((min - 1.488).abs() < 1e-3 && max == 24_000.0 && default == 440.0);
+        // A default inside the fraction range is a fraction too
+        assert_eq!(
+            control_range(Some(0.0), Some(0.5), Some(0.25), Some(44_100.0)),
+            (0.0, 22_050.0, 11_025.0)
+        );
+        // Plain ranges are only made sane
+        assert_eq!(
+            control_range(Some(5.0), Some(1.0), Some(9.0), None),
+            (1.0, 5.0, 5.0)
+        );
+        assert_eq!(control_range(None, None, None, None), (0.0, 1.0, 0.0));
+    }
+
+    #[test]
+    fn tempo_ports_get_a_beat_in_their_own_unit() {
+        let port = |unit: Option<&str>, min: f32, max: f32| PortInfo {
+            unit: unit.map(str::to_string),
+            min,
+            max,
+            tempo: true,
+            ..PortInfo::control(0, "Tempo", min, max, min)
+        };
+        assert_eq!(port(Some("BPM"), 20.0, 300.0).tempo_value(120.0), 120.0);
+        assert_eq!(port(None, 20.0, 300.0).tempo_value(120.0), 120.0);
+        assert_eq!(port(Some("Hz"), 0.0, 20.0).tempo_value(120.0), 2.0);
+        assert_eq!(port(Some("ms"), 0.0, 2000.0).tempo_value(120.0), 500.0);
+        assert_eq!(port(Some("s"), 0.0, 4.0).tempo_value(120.0), 0.5);
+        // Kept in the port's range
+        assert_eq!(port(Some("ms"), 0.0, 400.0).tempo_value(120.0), 400.0);
+        assert_eq!(port(Some("Hz"), 5.0, 20.0).tempo_value(120.0), 5.0);
+    }
 
     #[test]
     fn pitch_shifters_have_their_own_family() {
@@ -1129,7 +1317,8 @@ mod tests {
                 "middle",
                 "treble",
                 "quality",
-                "eq_position"
+                "eq_position",
+                "calibrate"
             ]
         );
     }
@@ -1158,6 +1347,56 @@ mod tests {
             plugin.values_from_saved(Some(&[700.0]), None),
             [700.0, 0.3, 0.3]
         );
+    }
+
+    #[cfg(feature = "nam")]
+    #[test]
+    fn neural_presets_saved_before_calibrate_keep_their_sound() {
+        for uri in [NAM_URI, NAM_PEDAL_URI] {
+            let plugin = builtin_plugins()
+                .into_iter()
+                .find(|p| p.uri == uri)
+                .unwrap();
+            let at = |symbol| plugin.parameter_index(symbol).unwrap();
+            let (normalize, calibrate) = (at("normalize"), at("calibrate"));
+            // A new block: both on
+            let defaults = plugin.default_parameters();
+            assert_eq!((defaults[normalize], defaults[calibrate]), (1.0, 1.0));
+            for old in [0.0, 1.0] {
+                // Saved by symbol, before Calibrate existed: it follows
+                // the old Normalize, which did both
+                let mut saved = plugin.values_by_symbol(&defaults);
+                saved.remove("calibrate");
+                saved.insert("normalize".to_string(), old);
+                let values = plugin.values_from_saved(None, Some(&saved));
+                assert_eq!((values[normalize], values[calibrate]), (old, old), "{uri}");
+                // Saved by position, older still
+                let mut by_position = defaults[..calibrate].to_vec();
+                by_position[normalize] = old;
+                let values = plugin.values_from_saved(Some(&by_position), None);
+                assert_eq!((values[normalize], values[calibrate]), (old, old), "{uri}");
+            }
+            // The editor shows Calibrate after Normalize; the knob strip
+            // keeps the other controls where they were
+            let sorted = |key: fn(&PortInfo) -> Option<u32>| {
+                let mut ports: Vec<&PortInfo> = plugin.control_inputs().collect();
+                ports.sort_by_key(|p| key(p));
+                ports.iter().map(|p| p.symbol.clone()).collect::<Vec<_>>()
+            };
+            let editor = sorted(|p| p.order);
+            assert_eq!(editor[2..4], ["normalize", "calibrate"], "{uri}");
+            let strip = sorted(|p| p.primary);
+            assert_eq!(
+                strip[..5],
+                ["input", "output", "normalize", "gate", "threshold"]
+            );
+            assert_eq!(strip.last().map(String::as_str), Some("calibrate"));
+            // Saved with both: each keeps its own value
+            let mut saved = plugin.values_by_symbol(&defaults);
+            saved.insert("calibrate".to_string(), 0.0);
+            let values = plugin.values_from_saved(None, Some(&saved));
+            assert_eq!((values[normalize], values[calibrate]), (1.0, 0.0));
+        }
     }
 
     #[test]

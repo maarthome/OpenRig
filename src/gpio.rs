@@ -22,8 +22,7 @@ use anyhow::{Context, Result};
 use gpiocdev::line::{Bias, EdgeDetection, EdgeKind, Value};
 use gpiocdev::{Chip, Request};
 use pedalboard::hardware::{Hardware, Line, LONG_PRESS};
-use slint::platform::{Key, WindowEvent};
-use slint::ComponentHandle;
+use slint::platform::Key;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU8, Ordering};
 use std::sync::Arc;
@@ -39,13 +38,7 @@ const DEBOUNCE: Duration = Duration::from_millis(30);
 const QUADRATURE: [i8; 16] = [0, -1, 1, 0, 1, 0, 0, -1, -1, 0, 0, 1, 0, 1, -1, 0];
 
 fn press_key(app: &slint::Weak<App>, key: Key) {
-    crate::ui(app, move |app| {
-        let text: slint::SharedString = key.into();
-        app.window()
-            .dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
-        app.window()
-            .dispatch_event(WindowEvent::KeyReleased { text });
-    });
+    crate::ui(app, move |app| crate::press_key(app, key));
 }
 
 /// Keeps the inputs (a thread per GPIO line) and the I2C polling alive:
@@ -107,8 +100,12 @@ struct I2cPolling {
 impl I2cPolling {
     fn start(app: &slint::Weak<App>, settings: pedalboard::hardware::I2cEncoders) -> Result<Self> {
         use pedalboard::i2c_encoders::{Encoders, Event};
-        let i2c =
-            rppal::i2c::I2c::new().context("Cannot open the I2C bus (enable it in config.txt)")?;
+        // Bus 1 is on GPIO 2 and 3; a Pi 4 may have it as bus 3. Bus 1's
+        // error is the one reported: the fallback's "no such file" would
+        // hide a refused access to /dev/i2c-1
+        let i2c = rppal::i2c::I2c::with_bus(1)
+            .or_else(|error| rppal::i2c::I2c::with_bus(3).map_err(|_| error))
+            .context("Cannot open the I2C bus /dev/i2c-1 (enable it in config.txt)")?;
         let mut bus = I2cBus(i2c);
         let mut encoders = Encoders::open(&mut bus, settings)?;
         let found = encoders.found();

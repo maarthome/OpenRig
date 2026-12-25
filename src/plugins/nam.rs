@@ -21,7 +21,7 @@ extern "C" {
     fn pb_nam_free(model: *mut c_void);
     fn pb_nam_process(model: *mut c_void, input: *const f32, output: *mut f32, frames: usize);
     fn pb_nam_sample_rate(model: *mut c_void) -> f32;
-    fn pb_nam_input_adjustment(model: *mut c_void) -> f32;
+    fn pb_nam_input_level_dbu(model: *mut c_void) -> f32;
     fn pb_nam_output_adjustment(model: *mut c_void) -> f32;
     fn pb_nam_has_quality(model: *mut c_void) -> bool;
     fn pb_nam_set_quality(model: *mut c_void, quality: f32);
@@ -36,6 +36,9 @@ pub struct NamModel {
     handle: *mut c_void,
     max_block: usize,
     has_quality: bool,
+    /// Calibration of the capture, read once at load
+    input_level_dbu: Option<f32>,
+    output_adjustment_db: f32,
 }
 
 // SAFETY: the C++ model has no thread affinity; `&mut self` makes every
@@ -76,10 +79,16 @@ impl NamModel {
         }
         // SAFETY: a model just loaded
         let has_quality = unsafe { pb_nam_has_quality(handle) };
+        // SAFETY: as above
+        let input_level_dbu = unsafe { pb_nam_input_level_dbu(handle) };
+        // SAFETY: as above
+        let output_adjustment_db = unsafe { pb_nam_output_adjustment(handle) };
         Ok(Self {
             handle,
             max_block,
             has_quality,
+            input_level_dbu: input_level_dbu.is_finite().then_some(input_level_dbu),
+            output_adjustment_db,
         })
     }
 
@@ -112,16 +121,23 @@ impl NamModel {
         (rate > 0.0).then_some(rate)
     }
 
-    /// Input gain (dB) bringing the signal to the level the model expects
-    pub fn input_adjustment_db(&self) -> f32 {
-        // SAFETY: a live model
-        unsafe { pb_nam_input_adjustment(self.handle) }
+    /// Level (dBu) that reached 0 dBFS on the interface the capture was
+    /// made with, if the file says
+    pub fn input_level_dbu(&self) -> Option<f32> {
+        self.input_level_dbu
+    }
+
+    /// Input gain (dB) making a signal through an interface reaching 0 dBFS
+    /// at `interface_dbu` hit the model as hard as it hit the captured gear
+    /// (0 for a model that does not give its level)
+    pub fn input_adjustment_db(&self, interface_dbu: f32) -> f32 {
+        self.input_level_dbu
+            .map_or(0.0, |level| interface_dbu - level)
     }
 
     /// Output gain (dB) bringing the model to a standard loudness
     pub fn output_adjustment_db(&self) -> f32 {
-        // SAFETY: a live model
-        unsafe { pb_nam_output_adjustment(self.handle) }
+        self.output_adjustment_db
     }
 }
 
@@ -257,6 +273,24 @@ mod tests {
         let mut plain = NamModel::load(&example("wavenet.nam"), 48000.0, 128).unwrap();
         assert!(!plain.has_quality());
         plain.set_quality(QUALITY_LIGHT);
+    }
+
+    #[test]
+    fn calibrates_the_input_from_the_capture_level() {
+        // Captured through an interface reaching 0 dBFS at +18.3 dBu
+        let model = NamModel::load(&example("wavenet.nam"), 48000.0, 128).unwrap();
+        assert_eq!(model.input_level_dbu(), Some(18.3));
+        assert!((model.input_adjustment_db(18.3)).abs() < 1e-4);
+        // The default +12 dBu: as before the level could be set
+        assert!((model.input_adjustment_db(12.0) + 6.3).abs() < 1e-4);
+        // A hotter interface needs more gain to hit the model as hard
+        assert!((model.input_adjustment_db(24.0) - 5.7).abs() < 1e-4);
+        assert!((model.output_adjustment_db() - (-18.0 + 20.0207)).abs() < 1e-3);
+
+        // No level in the file: nothing to calibrate against
+        let unknown = NamModel::load(&example("slimmable_container.nam"), 48000.0, 128).unwrap();
+        assert_eq!(unknown.input_level_dbu(), None);
+        assert_eq!(unknown.input_adjustment_db(4.0), 0.0);
     }
 
     #[test]

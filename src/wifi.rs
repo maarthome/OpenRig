@@ -7,7 +7,12 @@
 //! call them off the UI thread.
 
 use std::process::{Command, Output};
-use tracing::{debug, warn};
+use std::time::{Duration, Instant};
+use tracing::{debug, info, warn};
+
+/// How long a join waits for a scan that sees the network, once the card
+/// is free to scan
+const SCAN_WAIT: Duration = Duration::from_secs(15);
 
 /// A network seen by the last scan
 #[derive(Debug, Clone, PartialEq)]
@@ -116,24 +121,14 @@ impl Wifi {
     /// Networks in range, the current one first, then by signal. A rescan
     /// takes a few seconds; without it NetworkManager answers from its cache.
     pub fn networks(&self, rescan: bool) -> Result<Vec<Network>> {
-        let list = nmcli(&[
-            "-t",
-            "-f",
-            "IN-USE,SSID,SIGNAL,SECURITY",
-            "device",
-            "wifi",
-            "list",
-            "ifname",
-            &self.device,
-            "--rescan",
-            if rescan { "yes" } else { "no" },
-        ])?;
+        let list = self.scan("IN-USE,SSID,SIGNAL,SECURITY", rescan)?;
         let saved = nmcli(&["-t", "-f", "NAME,TYPE", "connection", "show"])?;
         Ok(parse_networks(&list, &saved_wifi(&saved)))
     }
 
     /// Join a network: a saved one needs no password
     pub fn connect(&self, ssid: &str, password: Option<&str>) -> Result<()> {
+        self.prepare_join(ssid)?;
         let saved = saved_wifi(&nmcli(&["-t", "-f", "NAME,TYPE", "connection", "show"])?)
             .iter()
             .any(|n| n == ssid);
@@ -165,19 +160,7 @@ impl Wifi {
             Err(e) => {
                 // What the network asks for: a WPA3-only network refused
                 // by a supplicant without SAE also reads "Secrets were required"
-                let list = nmcli(&[
-                    "-t",
-                    "-f",
-                    "SSID,SECURITY",
-                    "device",
-                    "wifi",
-                    "list",
-                    "ifname",
-                    &self.device,
-                    "--rescan",
-                    "no",
-                ])
-                .unwrap_or_default();
+                let list = self.scan("SSID,SECURITY", false).unwrap_or_default();
                 warn!(
                     ssid = %ssid,
                     security = %security_of(&list, ssid).join(" / "),
@@ -195,6 +178,78 @@ impl Wifi {
                 Err(e)
             }
         }
+    }
+
+    /// NetworkManager joins only a network its last scan saw. While the card
+    /// is an access point (the remote control's hotspot) it does not scan,
+    /// and a join fails with "No network with SSID … found": take the
+    /// access point down first, then wait for a scan that sees `ssid`. A
+    /// network still missing after that is left to the join to report.
+    fn prepare_join(&self, ssid: &str) -> Result<()> {
+        let released = match self.access_point()? {
+            Some(uuid) => {
+                info!(ssid = %ssid, "Hotspot taken down to join a network");
+                nmcli(&["connection", "down", "uuid", &uuid])?;
+                true
+            }
+            None => false,
+        };
+        let sees = |rescan| {
+            self.scan("SSID", rescan)
+                .is_ok_and(|list| lists_ssid(&list, ssid))
+        };
+        if !released && sees(false) {
+            return Ok(());
+        }
+        let deadline = Instant::now() + SCAN_WAIT;
+        // Right after the access point goes down, or right after another
+        // scan, NetworkManager may refuse to scan for a moment
+        while !sees(true) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_secs(2));
+        }
+        Ok(())
+    }
+
+    /// The networks of the card's scan list (`nmcli -t device wifi list`),
+    /// with the terse `fields`. A rescan takes a few seconds; without it
+    /// NetworkManager answers from its cache.
+    fn scan(&self, fields: &str, rescan: bool) -> Result<String> {
+        nmcli(&[
+            "-t",
+            "-f",
+            fields,
+            "device",
+            "wifi",
+            "list",
+            "ifname",
+            &self.device,
+            "--rescan",
+            if rescan { "yes" } else { "no" },
+        ])
+    }
+
+    /// The connection holding the card as an access point, if any
+    fn access_point(&self) -> Result<Option<String>> {
+        let show = nmcli(&[
+            "-t",
+            "-f",
+            "GENERAL.CON-UUID",
+            "device",
+            "show",
+            &self.device,
+        ])?;
+        let Some(uuid) = active_uuid(&show) else {
+            return Ok(None);
+        };
+        let mode = nmcli(&[
+            "-g",
+            "802-11-wireless.mode",
+            "connection",
+            "show",
+            "uuid",
+            uuid,
+        ])?;
+        Ok((mode.trim() == "ap").then(|| uuid.to_string()))
     }
 
     pub fn disconnect(&self) -> Result<()> {
@@ -301,6 +356,21 @@ fn wifi_device(devices: &str) -> Option<String> {
         .map(|f| f[0].clone())
 }
 
+/// The active connection in `nmcli -t -f GENERAL.CON-UUID device show`
+fn active_uuid(show: &str) -> Option<&str> {
+    show.lines()
+        .find_map(|l| l.strip_prefix("GENERAL.CON-UUID:"))
+        .map(str::trim)
+        .filter(|u| !u.is_empty() && *u != "--")
+}
+
+/// `ssid` is in `nmcli -t -f SSID device wifi list`
+fn lists_ssid(list: &str, ssid: &str) -> bool {
+    list.lines()
+        .map(split_terse)
+        .any(|f| f.first().is_some_and(|s| s == ssid))
+}
+
 /// Names of the saved Wi-Fi profiles (`nmcli -t -f NAME,TYPE connection show`)
 fn saved_wifi(connections: &str) -> Vec<String> {
     connections
@@ -394,6 +464,26 @@ mod tests {
             ["*", "Cafe:Wifi", "80", "WPA2"]
         );
         assert_eq!(split_terse(r"a\\b:"), [r"a\b", ""]);
+    }
+
+    #[test]
+    fn the_active_connection_of_the_device() {
+        assert_eq!(
+            active_uuid("GENERAL.CON-UUID:0b1c2d3e-aaaa-bbbb-cccc-111122223333\n"),
+            Some("0b1c2d3e-aaaa-bbbb-cccc-111122223333")
+        );
+        assert_eq!(active_uuid("GENERAL.CON-UUID:\n"), None);
+        assert_eq!(active_uuid("GENERAL.CON-UUID:--\n"), None);
+        assert_eq!(active_uuid(""), None);
+    }
+
+    #[test]
+    fn a_network_in_the_scan_list() {
+        let list = "Home\nCafe\\:Wifi\n\nOpenRig-6A04\n";
+        assert!(lists_ssid(list, "Home"));
+        assert!(lists_ssid(list, "Cafe:Wifi"));
+        assert!(!lists_ssid(list, "Hom"));
+        assert!(!lists_ssid("", "Home"));
     }
 
     #[test]

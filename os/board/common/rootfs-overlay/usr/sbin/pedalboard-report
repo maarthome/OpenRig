@@ -2,7 +2,8 @@
 #
 # What to paste in a bug report: versions, settings, the display, the audio
 # interface, its driver and how JACK opened it, the GPIO pins, and the log
-# of JACK and the app, the Wi-Fi state and log, and Network MIDI (state,
+# of JACK and the app, the Wi-Fi state and log, MIDI (the sequencer node,
+# the app's MIDI log) and Network MIDI (state,
 # sessions, the devices allowed or blocked: names and addresses only).
 # Read-only. Run as root over SSH, e.g.
 #
@@ -45,21 +46,35 @@ if [ -e "$boot" ] && dir=$(mktemp -d); then
 fi
 
 section "Display"
-grep '^display_rotation=' /run/pedalboard/config 2>/dev/null ||
-	grep '^display_rotation=' /etc/pedalboard/defaults
+grep -E '^display_(rotation|zoom)=' /run/pedalboard/config 2>/dev/null ||
+	grep -E '^display_(rotation|zoom)=' /etc/pedalboard/defaults
 for c in /sys/class/drm/card*-*; do
 	[ -r "$c/status" ] || continue
 	printf '%s: %s, %s, modes: %s\n' "${c##*/}" "$(cat "$c/status")" \
 		"$(cat "$c/enabled" 2>/dev/null)" "$(tr '\n' ' ' <"$c/modes" 2>/dev/null)"
 done
+# simpledrm alone ("simple-framebuffer") draws on the firmware's
+# framebuffer: no driver took the GPU, the UI is drawn by the CPU (llvmpipe)
+drivers=
 for d in /sys/class/drm/card[0-9]*; do
 	case "${d##*/}" in *-*) continue ;; esac
 	[ -e "$d/device/driver" ] || continue
 	driver=$(readlink "$d/device/driver")
 	echo "${d##*/}: driver ${driver##*/}"
+	drivers="$drivers ${driver##*/}"
+done
+[ "$drivers" = " simple-framebuffer" ] &&
+	echo "display: fallback (simpledrm), no driver for this GPU: drawn by the CPU"
+# PCs: the graphics chips (PCI class 03xx) and the driver bound to each
+for d in /sys/bus/pci/devices/*; do
+	case "$(cat "$d/class" 2>/dev/null)" in 0x03*) ;; *) continue ;; esac
+	driver=none
+	[ -e "$d/driver" ] && driver=$(readlink "$d/driver") && driver=${driver##*/}
+	printf 'gpu %s: %s:%s, driver %s\n' "${d##*/}" \
+		"$(sed 's/^0x//' "$d/vendor")" "$(sed 's/^0x//' "$d/device")" "$driver"
 done
 echo "modules:"
-lsmod | grep -i -E 'panel|ili|il79600|drm|vc4|goodix|edt|touch|regulator|pwm_bl|i2c_mux'
+lsmod | grep -i -E 'panel|ili|il79600|drm|vc4|i915|virtio_gpu|goodix|edt|touch|regulator|pwm_bl|i2c_mux'
 
 # Raspberry Pi: the bootloader (it detects DSI displays and applies their
 # overlay) and the display nodes the overlays added to the device tree
@@ -95,7 +110,7 @@ section "Input devices"
 grep -E '^(N|H):' /proc/bus/input/devices
 
 section "Kernel messages (display)"
-dmesg | grep -i -E 'dsi|panel|ili|drm|vc4|goodix|gt911|touch|backlight|i2c|regulator|v3d' | tail -80
+dmesg | grep -i -E 'dsi|panel|ili|drm|vc4|i915|simpledrm|simple-framebuffer|goodix|gt911|touch|backlight|i2c|regulator|v3d' | tail -80
 
 section "Sound cards"
 cat /proc/asound/cards
@@ -121,6 +136,8 @@ for card in /proc/asound/card[0-9]*; do
 	echo "card $n:"
 	amixer -c "$n" scontents 2>&1 | head -100
 done
+echo "saved settings: $(grep '^state\.' /var/lib/alsa/asound.state 2>/dev/null | tr -d '{' | tr '\n' ' ')"
+grep ' mixer: ' /var/log/messages 2>/dev/null | tail -10
 
 section "Kernel messages (audio)"
 dmesg | grep -i -E 'snd|asoc|i2s|codec|dac|adc|hifiberry|audio|dma|xrun|underrun|usb.*(audio|midi)' | tail -80
@@ -152,6 +169,11 @@ dmesg | grep -i -E 'brcmf|cfg80211|ieee80211' | tail -20
 echo "wpa_supplicant SAE (WPA3): $(grep -c 'SAE' /usr/sbin/wpa_supplicant 2>/dev/null) references"
 grep -E ' (NetworkManager|wpa_supplicant)(\[[0-9]+\])?: ' /var/log/messages 2>/dev/null | tail -80
 
+section "MIDI"
+# The ALSA sequencer: root:audio 0660 once the launcher or udev set it
+ls -l /dev/snd/seq 2>&1
+grep -E ' pedalboard(\[[0-9]+\])?: .*MIDI' /var/log/messages 2>/dev/null | tail -20
+
 section "Network MIDI"
 echo "enabled: $(cat /data/network-midi/enabled 2>/dev/null || echo off)"
 echo "session name: $(cat /data/network-midi/name 2>/dev/null || echo "$(hostname) (host name)")"
@@ -167,10 +189,17 @@ section "Remote control"
 echo "app: $(cat /run/pedalboard/app/remote 2>/dev/null || echo "(no status: app not running?)")"
 echo "hotspot: $(cat /run/pedalboard/remote/hotspot 2>/dev/null || echo "(no status)")"
 [ -e /data/pedalboard/remote.json ] && echo "password: set" || echo "password: not set"
+echo "name: $(hostname).local (id: $(cat /data/pedal-id 2>/dev/null || echo "not saved"))"
+if /usr/sbin/avahi-daemon -c 2>/dev/null; then
+	echo "mDNS: avahi-daemon announces the name"
+else
+	echo "mDNS: avahi-daemon not running"
+fi
+echo "hotspot DNS: $(cat /run/pedalboard/hosts 2>/dev/null || echo "(no hosts file)")"
 if command -v nmcli >/dev/null 2>&1; then
 	nmcli -f NAME,TYPE,DEVICE,ACTIVE connection show 2>&1 | grep -E '^NAME|OpenRig-hotspot'
 fi
-grep -E ' (pedalboard-hotspot|dnsmasq-dhcp|dnsmasq)(\[[0-9]+\])?: ' /var/log/messages 2>/dev/null | tail -30
+grep -E ' (pedalboard-name|pedalboard-mdns|pedalboard-hotspot|dnsmasq-dhcp|dnsmasq)(\[[0-9]+\])?: ' /var/log/messages 2>/dev/null | tail -30
 
 section "USB drives"
 grep ' /media/' /proc/mounts || echo "(none mounted)"

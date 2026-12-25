@@ -18,8 +18,8 @@ use tracing::{error, info, warn};
 use pedalboard::audio::ChainNode;
 use pedalboard::midi::Step;
 use pedalboard::remote::protocol::{
-    self, Block, Command, Param, ParamOption, PresetRef, SceneTile, Setlist, SetlistSlot, Snapshot,
-    Telemetry, TunerReading,
+    self, Block, Command, Live, LiveTile, Param, ParamOption, PresetRef, SceneTile, Setlist,
+    SetlistSlot, Snapshot, Telemetry, TunerReading,
 };
 use pedalboard::remote::{Remote, Server, Status};
 use pedalboard::state::{AppState, PresetStep, SCENE_COUNT};
@@ -241,8 +241,9 @@ pub fn setup(app: &App, state: &Arc<AppState>, headless: bool) {
         write_status_file("off");
         if headless {
             warn!(
-                "Remote control: no password set, and no touchscreen: only footswitches and \
-                 MIDI control the pedal. Set remote_password in pedalboard.txt."
+                "Remote control: no password set, and the UI runs headless: only footswitches \
+                 and MIDI control the pedal. Set remote_password in pedalboard.txt to see the \
+                 UI in a browser."
             );
         }
     }
@@ -320,6 +321,7 @@ fn stop(app: &App) {
     global.set_enabled(false);
     global.set_clients(0);
     global.set_addresses("".into());
+    global.set_url("".into());
     write_status_file("off");
 }
 
@@ -327,6 +329,7 @@ fn refresh_card(app: &App) {
     let Some(remote) = active() else { return };
     let global = app.global::<RemoteControl>();
     global.set_clients(remote.clients() as i32);
+    global.set_url(remote.url().unwrap_or_default().into());
     let hotspot = std::fs::read_to_string(HOTSPOT_STATUS)
         .map(|s| s.trim().to_string())
         .unwrap_or_default();
@@ -511,7 +514,7 @@ fn apply(app: &App, state: &AppState, command: Command) {
 
 /// The block `block` still is plugin `uri` (no preset loaded meanwhile)
 fn same_block(state: &AppState, block: usize, uri: &str) -> bool {
-    crate::block_uri(&state.chain(), block).is_some_and(|u| u == uri)
+    state.plugin_uri(block).is_some_and(|u| u == uri)
 }
 
 fn run(app: &App, state: &AppState, command: Command) {
@@ -569,25 +572,29 @@ fn run(app: &App, state: &AppState, command: Command) {
 fn build_snapshot(app: &App, state: &AppState, editor: bool) -> Snapshot {
     let chain = state.chain();
     let current = state.current_preset_id();
-    let setlist = state.current_scene_id().map(|id| {
+    // Rows in the order of the pedal's Live page
+    let live = state.live_settings();
+    let setlist = state.current_setlist_id().map(|id| {
         let name = state
-            .list_scenes()
+            .setlist_refs()
             .into_iter()
-            .find(|s| s.id == id)
-            .map(|s| s.name)
+            .find(|(scene, _)| *scene == id)
+            .map(|(_, name)| name)
             .unwrap_or_default();
         Setlist {
             id,
             name,
-            slots: views::scene_slot_views(state)
-                .into_iter()
-                .map(|s| SetlistSlot {
-                    slot: s.slot,
-                    name: s.preset_name,
-                    empty: s.is_empty,
-                    active: s.active,
-                })
-                .collect(),
+            slots: live.on_screen(
+                views::setlist_slot_views(state)
+                    .into_iter()
+                    .map(|s| SetlistSlot {
+                        slot: s.slot,
+                        name: s.preset_name,
+                        empty: s.is_empty,
+                        active: s.active,
+                    })
+                    .collect(),
+            ),
         }
     });
     let blocks = chain
@@ -648,25 +655,50 @@ fn build_snapshot(app: &App, state: &AppState, editor: bool) -> Snapshot {
             name: state.current_preset_name(),
         }),
         presets: state
-            .list_presets()
+            .preset_refs()
             .into_iter()
-            .map(|p| PresetRef {
-                id: p.id,
-                name: p.name,
-            })
+            .map(|(id, name)| PresetRef { id, name })
             .collect(),
         setlist,
-        scenes: (0..SCENE_COUNT)
-            .map(|slot| SceneTile {
-                slot,
-                name: chain.scene_name(slot),
-                used: chain.scene_used(slot),
-                active: slot == chain.scene,
-            })
-            .collect(),
+        scenes: live.on_screen(
+            (0..SCENE_COUNT)
+                .map(|slot| SceneTile {
+                    slot,
+                    name: chain.scene_name(slot),
+                    used: chain.scene_used(slot),
+                    active: slot == chain.scene,
+                })
+                .collect(),
+        ),
         scene_name: chain.scene_name(chain.scene),
+        scene_edited: state.edit_status().scene_edited,
         bpm: chain.bpm,
         blocks,
+        live: live_tiles(app),
         status: app.get_status_message().to_string(),
+    }
+}
+
+/// The Live page's tiles as the screen shows them (see live_ui::refresh)
+fn live_tiles(app: &App) -> Live {
+    use slint::Model;
+    let color = |c: slint::Color| format!("#{:02x}{:02x}{:02x}", c.red(), c.green(), c.blue());
+    Live {
+        mode: app.get_live_mode().to_string(),
+        tiles: app
+            .get_live_tiles()
+            .iter()
+            .enumerate()
+            .map(|(slot, tile)| LiveTile {
+                slot,
+                title: tile.title.to_string(),
+                subtitle: tile.subtitle.to_string(),
+                active: tile.active,
+                empty: tile.empty,
+                color: color(tile.color),
+                switch: usize::try_from(tile.switch).ok().filter(|&n| n > 0),
+                momentary: tile.momentary,
+            })
+            .collect(),
     }
 }

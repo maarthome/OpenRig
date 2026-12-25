@@ -2,6 +2,7 @@ import { Theme } from "../theme.slint";
 import { Icon, Button } from "controls.slint";
 import { ResourceStatus } from "../types.slint";
 import { LogoMark } from "logo.slint";
+import { MetronomeKey } from "metronome.slint";
 
 // One navigation tab: icon above label, lit (LED strip) when active.
 // Compact: icon only, for narrow screens.
@@ -66,6 +67,13 @@ export component TopBar inherits Rectangle {
     in property <bool> audio-running: false;
     in property <ResourceStatus> resources;
     in property <bool> menu-badge: false;       // dot on ⋮: an update to install
+    in property <bool> metronome-on: false;
+    in property <int> metronome-beat: 0;        // beat of the bar, from 1
+    in property <int> metronome-clicks: 0;      // changes on every click
+    // Save key by the preset (Rack and block editor); lit when there is
+    // something to save, as on the Presets page
+    in property <bool> show-save: false;
+    in property <bool> can-save: false;
 
     callback back-clicked();
     callback resources-clicked();
@@ -75,21 +83,23 @@ export component TopBar inherits Rectangle {
     callback presets-clicked();
     callback live-clicked();
     callback looper-clicked();
+    callback metronome-clicked();
+    callback save-clicked();
 
     height: Theme.top-bar-height;
     background: Theme.panel;
 
-    // The full bar (preset box, meter, labelled tabs, menu) needs about
-    // 850px. Below that, the tabs drop their labels and the preset box
+    // The full bar (preset box, meter, metronome, labelled tabs, menu) needs
+    // about 920px. Below that, the tabs drop their labels and the preset box
     // shrinks, so the menu button never leaves the screen (800x480 DSI).
     // Set when the width changes, not bound to it: the bar's width depends
     // on its layout, which depends on this (binding loop).
     property <bool> compact: false;
     init => {
-        root.compact = root.width < 880px;
+        root.compact = root.width < 950px;
     }
     changed width => {
-        root.compact = root.width < 880px;
+        root.compact = root.width < 950px;
     }
 
     HorizontalLayout {
@@ -101,6 +111,8 @@ export component TopBar inherits Rectangle {
 
         // Left: back button (sub-views) or preset selector
         if root.show-back-button: Button {
+            // Never squeezed by a long title: the title elides instead
+            min-width: self.preferred-width;
             icon: "back";
             text: root.back-label;
             variant: "ghost";
@@ -209,6 +221,18 @@ export component TopBar inherits Rectangle {
             }
         }
 
+        // Saves the edits into the preset, as Save on the Presets page
+        if root.show-save: Button {
+            horizontal-stretch: 0;
+            icon: "save";
+            text: root.compact ? "" : "Save";
+            variant: "primary";
+            enabled: root.can-save;
+            clicked => {
+                root.save-clicked();
+            }
+        }
+
         Rectangle {
             horizontal-stretch: 1;
         }
@@ -263,6 +287,17 @@ export component TopBar inherits Rectangle {
                 clicked => {
                     root.resources-clicked();
                 }
+            }
+        }
+
+        // The metronome, from any page
+        MetronomeKey {
+            on: root.metronome-on;
+            beat: root.metronome-beat;
+            clicks: root.metronome-clicks;
+            compact: root.compact;
+            clicked => {
+                root.metronome-clicked();
             }
         }
 

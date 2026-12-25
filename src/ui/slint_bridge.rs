@@ -2,7 +2,6 @@
 //! the binary (the generated Slint types only exist there).
 
 use crate::sync::MutexExt;
-use chrono::{Local, TimeZone};
 
 use crate::audio::split_chain::walk;
 use crate::audio::ChainNode;
@@ -199,10 +198,10 @@ pub struct SceneSlotView {
 }
 
 fn format_date(timestamp: u64) -> String {
-    Local
-        .timestamp_opt(timestamp as i64, 0)
-        .single()
-        .map(|d| d.format("%d/%m/%Y %H:%M").to_string())
+    i64::try_from(timestamp)
+        .ok()
+        .and_then(super::text::from_timestamp)
+        .map(super::text::date_time)
         .unwrap_or_default()
 }
 
@@ -249,24 +248,13 @@ pub fn plugin_views(state: &AppState) -> Vec<PluginView> {
 fn has_quality(path: &std::path::Path) -> bool {
     #[cfg(feature = "nam")]
     {
-        use std::collections::HashMap;
-        use std::sync::Mutex;
-        use std::time::SystemTime;
-        static KNOWN: Mutex<Option<HashMap<std::path::PathBuf, (SystemTime, bool)>>> =
-            Mutex::new(None);
-        let Ok(modified) = std::fs::metadata(path).and_then(|m| m.modified()) else {
-            return false;
-        };
-        let mut known = KNOWN.locked();
-        let known = known.get_or_insert_with(HashMap::new);
-        if let Some(&(time, quality)) = known.get(path) {
-            if time == modified {
-                return quality;
-            }
-        }
-        let quality = crate::plugins::nam::file_has_quality(path);
-        known.insert(path.to_path_buf(), (modified, quality));
-        quality
+        static KNOWN: crate::sync::MtimeCache<std::path::PathBuf, bool> =
+            crate::sync::MtimeCache::new();
+        KNOWN
+            .get_or(path.to_path_buf(), crate::sync::modified(path), || {
+                Some(crate::plugins::nam::file_has_quality(path))
+            })
+            .unwrap_or(false)
     }
     #[cfg(not(feature = "nam"))]
     {
@@ -372,9 +360,9 @@ pub fn preset_views(state: &AppState) -> Vec<PresetView> {
         .collect()
 }
 
-pub fn scene_views(state: &AppState) -> Vec<SceneView> {
+pub fn setlist_views(state: &AppState) -> Vec<SceneView> {
     state
-        .list_scenes()
+        .list_setlists()
         .into_iter()
         .map(|s| SceneView {
             preset_count: s.preset_slots.iter().flatten().count(),
@@ -385,16 +373,16 @@ pub fn scene_views(state: &AppState) -> Vec<SceneView> {
         .collect()
 }
 
-/// Slots of the current scene (empty if no scene is loaded)
-pub fn scene_slot_views(state: &AppState) -> Vec<SceneSlotView> {
+/// Slots of the open setlist (empty if no setlist is open)
+pub fn setlist_slot_views(state: &AppState) -> Vec<SceneSlotView> {
     let (slots, active) = {
-        let scenes = state.scene_manager.locked();
-        match scenes.current_scene() {
-            Some(scene) => (scene.preset_slots.clone(), scenes.active_slot()),
+        let setlists = state.setlist_manager.locked();
+        match setlists.current_setlist() {
+            Some(setlist) => (setlist.preset_slots.clone(), setlists.active_slot()),
             None => return Vec::new(),
         }
     };
-    let presets = state.list_presets();
+    let presets = state.preset_refs();
     slots
         .into_iter()
         .enumerate()
@@ -405,8 +393,8 @@ pub fn scene_slot_views(state: &AppState) -> Vec<SceneSlotView> {
                 .map(|id| {
                     presets
                         .iter()
-                        .find(|p| &p.id == id)
-                        .map(|p| p.name.clone())
+                        .find(|(preset, _)| preset == id)
+                        .map(|(_, name)| name.clone())
                         .unwrap_or_else(|| "Missing preset".to_string())
                 })
                 .unwrap_or_default(),
@@ -628,6 +616,7 @@ mod tests {
                 short_name: "GREEN".into(),
                 tagline: String::new(),
                 view: None,
+                waveform: None,
             }),
             ..PluginInfo::default()
         };

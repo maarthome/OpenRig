@@ -27,6 +27,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use tracing::{info, warn};
 
+use crate::plugins::{lv2_dir, lv2_state_dir};
 use crate::rigs::format::is_safe_relative_path;
 
 /// Version of the archive layout; newer ones are refused
@@ -97,11 +98,19 @@ impl Part {
             Part::Settings => &[
                 "session.json",
                 "param-layout.json",
+                "favorite-blocks.json",
                 "hardware.json",
                 "routing.json",
+                "eq-profiles.json",
                 "network-midi.json",
             ],
-            Part::Presets => &["presets"],
+            // The files plugin states name (block settings and presets
+            // hold the states)
+            Part::Presets => &[
+                "presets",
+                crate::presets::block::DIR,
+                lv2_state_dir::STATE_DIR,
+            ],
             Part::Setlists => &["scenes"],
             Part::Rigs => &["rigs"],
             Part::Loops => &["loops"],
@@ -159,6 +168,8 @@ pub struct Manifest {
     /// CPU architecture of the pedalboard ("aarch64", "x86_64"): plugins
     /// built for another one are not restored
     pub arch: String,
+    /// Parts this version knows; a newer one's are left out
+    #[serde(deserialize_with = "known_parts")]
     pub parts: Vec<Part>,
     /// Every file of the archive, relative to the data directory
     pub files: Vec<String>,
@@ -180,6 +191,18 @@ pub struct Manifest {
     /// The data a restore replaced, kept for its undo
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub undo: bool,
+}
+
+/// The parts of a manifest this version knows, so a backup made by a newer
+/// OpenRig with a new part still restores the rest
+fn known_parts<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Vec<Part>, D::Error> {
+    let names = Vec::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(names
+        .into_iter()
+        .filter_map(|name| serde_json::from_value(name).ok())
+        .collect())
 }
 
 impl Manifest {
@@ -221,7 +244,8 @@ impl Options {
 }
 
 /// Every regular file under `dir` (relative, `/`-separated, sorted), with
-/// sizes. Links, temporary files and unsafe names are skipped.
+/// sizes. Links, temporary files, unsafe names and the plugins' scratch
+/// folder are skipped.
 fn walk(root: &Path, rel: &str, out: &mut Vec<(String, u64)>) {
     let path = root.join(rel);
     let Ok(meta) = fs::symlink_metadata(&path) else {
@@ -233,7 +257,7 @@ fn walk(root: &Path, rel: &str, out: &mut Vec<(String, u64)>) {
         }
         return;
     }
-    if !meta.is_dir() {
+    if !meta.is_dir() || is_scratch(rel) {
         return;
     }
     let Ok(entries) = fs::read_dir(&path) else {
@@ -247,6 +271,14 @@ fn walk(root: &Path, rel: &str, out: &mut Vec<(String, u64)>) {
     for name in names {
         walk(root, &format!("{rel}/{name}"), out);
     }
+}
+
+/// The folder where running plugins make their files: nothing a saved state
+/// names (those are copied out of it), removed at start
+fn is_scratch(rel: &str) -> bool {
+    rel.strip_prefix(lv2_state_dir::STATE_DIR)
+        .and_then(|r| r.strip_prefix('/'))
+        == Some(lv2_state_dir::SCRATCH_DIR)
 }
 
 /// The files of `parts` in `data_dir`
@@ -278,26 +310,8 @@ fn needs(
 ) {
     let (mut store, mut local_plugins) = (Vec::new(), Vec::new());
     let lv2 = data_dir.join("lv2");
-    let mut bundles: Vec<String> = fs::read_dir(&lv2)
-        .map(|entries| {
-            entries
-                .flatten()
-                .filter(|e| e.path().is_dir())
-                .filter_map(|e| e.file_name().into_string().ok())
-                .filter(|b| b.ends_with(".lv2") && !b.starts_with('.'))
-                .collect()
-        })
-        .unwrap_or_default();
-    bundles.sort();
-    #[derive(Deserialize)]
-    struct Receipt {
-        package: String,
-        version: String,
-    }
-    for bundle in bundles {
-        let receipt = fs::read(lv2.join(&bundle).join(".openrig.json"))
-            .ok()
-            .and_then(|b| serde_json::from_slice::<Receipt>(&b).ok());
+    for bundle in lv2_dir::bundles(&lv2) {
+        let receipt = lv2_dir::origin(&lv2.join(&bundle));
         match receipt {
             Some(r) => store.push(StorePlugin {
                 package: r.package,
@@ -524,34 +538,59 @@ fn manifest_of<R: Read>(mut entry: tar::Entry<R>) -> Result<Manifest> {
         .take(MAX_MANIFEST_BYTES)
         .read_to_end(&mut json)
         .context("Not a backup file")?;
-    let manifest: Manifest =
+    let mut manifest: Manifest =
         serde_json::from_slice(&json).map_err(|e| anyhow!("Unreadable manifest: {e}"))?;
-    check_manifest(&manifest)?;
+    let left_out = check_manifest(&mut manifest)?;
+    if !left_out.is_empty() {
+        warn!(
+            app_version = %manifest.app_version,
+            files = ?left_out,
+            "Backup files this version does not know: not restored"
+        );
+    }
     Ok(manifest)
 }
 
-fn check_manifest(manifest: &Manifest) -> Result<()> {
+/// Check a manifest; the files it lists that this version does not know
+/// (see [`Restore::LeaveOut`]) are taken out of it and returned
+fn check_manifest(manifest: &mut Manifest) -> Result<Vec<String>> {
     if manifest.format == 0 || manifest.format > FORMAT {
         bail!(
             "Made by a newer OpenRig ({}): update this one first",
             manifest.app_version
         );
     }
+    let mut left_out = Vec::new();
+    let mut files = Vec::with_capacity(manifest.files.len());
+    for path in std::mem::take(&mut manifest.files) {
+        match restore_of(&path, &manifest.parts)? {
+            Restore::Take => files.push(path),
+            Restore::LeaveOut => left_out.push(path),
+        }
+    }
+    manifest.files = files;
     if manifest.files.len() > MAX_FILES {
         bail!("The backup holds too many files");
     }
     if manifest.parts.is_empty() {
         bail!("The backup holds nothing");
     }
-    for path in &manifest.files {
-        allowed(path, &manifest.parts)?;
-    }
-    Ok(())
+    Ok(left_out)
 }
 
-/// A path of the archive: plain, relative, in one of the parts declared,
-/// never a secret
-fn allowed(path: &str, parts: &[Part]) -> Result<()> {
+/// What a restore does with a path of the archive
+#[derive(Debug, PartialEq, Eq)]
+enum Restore {
+    /// In one of the parts the backup declares
+    Take,
+    /// In no part this version knows: a file or folder a newer OpenRig
+    /// added to its backups, left out rather than refusing the whole backup
+    LeaveOut,
+}
+
+/// What a restore does with `path`; an error refuses the backup: an
+/// unsafe path, a secret, or a file of a part the backup does not declare
+fn restore_of(path: &str, parts: &[Part]) -> Result<Restore> {
     if !is_safe_relative_path(path) {
         bail!("Unsafe path in the backup: {}", path.escape_debug());
     }
@@ -560,8 +599,9 @@ fn allowed(path: &str, parts: &[Part]) -> Result<()> {
         bail!("The backup holds a file it must not: {first}");
     }
     match Part::of(first) {
-        Some(part) if parts.contains(&part) => Ok(()),
-        _ => bail!("Unexpected file in the backup: {}", path.escape_debug()),
+        Some(part) if parts.contains(&part) => Ok(Restore::Take),
+        Some(_) => bail!("Unexpected file in the backup: {}", path.escape_debug()),
+        None => Ok(Restore::LeaveOut),
     }
 }
 
@@ -639,7 +679,7 @@ fn unpack(staging: &Path, archive: impl Read) -> Result<Manifest> {
         match entry.header().entry_type() {
             tar::EntryType::Regular | tar::EntryType::Continuous => {}
             tar::EntryType::Directory => {
-                allowed(&path, &manifest.parts)?;
+                restore_of(&path, &manifest.parts)?;
                 continue;
             }
             other => bail!(
@@ -647,7 +687,16 @@ fn unpack(staging: &Path, archive: impl Read) -> Result<Manifest> {
                 path.escape_debug()
             ),
         }
-        allowed(&path, &manifest.parts)?;
+        if restore_of(&path, &manifest.parts)? == Restore::LeaveOut {
+            // Left out of the manifest too: read past it
+            total += entry.size();
+            if total > MAX_TOTAL_BYTES {
+                bail!("The backup is too large");
+            }
+            std::io::copy(&mut entry, &mut std::io::sink())
+                .with_context(|| format!("The backup file is damaged ({path})"))?;
+            continue;
+        }
         if !expected.contains(path.as_str()) {
             bail!("File not in the manifest: {}", path.escape_debug());
         }
@@ -764,9 +813,9 @@ pub fn apply_pending(data_dir: &Path) -> Result<Option<Manifest>> {
         }
         return Ok(None);
     }
-    let manifest: Manifest = crate::persist::load_json(&pending.join(MANIFEST))?
+    let mut manifest: Manifest = crate::persist::load_json(&pending.join(MANIFEST))?
         .ok_or_else(|| anyhow!("Restore manifest missing"))?;
-    check_manifest(&manifest)?;
+    check_manifest(&mut manifest)?;
     let items: Vec<&str> = manifest
         .parts
         .iter()
@@ -831,25 +880,6 @@ fn finish_undo(work: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Short size for people: "820 KB", "1.4 GB"
-pub fn human_size(bytes: u64) -> String {
-    const UNITS: [&str; 4] = ["KB", "MB", "GB", "TB"];
-    if bytes < 1000 {
-        return format!("{bytes} B");
-    }
-    let mut value = bytes as f64 / 1000.0;
-    let mut unit = 0;
-    while value >= 1000.0 && unit < UNITS.len() - 1 {
-        value /= 1000.0;
-        unit += 1;
-    }
-    if value < 10.0 {
-        format!("{value:.1} {}", UNITS[unit])
-    } else {
-        format!("{value:.0} {}", UNITS[unit])
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -871,9 +901,15 @@ mod tests {
     fn sample(dir: &Path) {
         put(dir, "session.json", br#"{"preset":"Lead"}"#);
         put(dir, "routing.json", b"{}");
+        put(dir, "eq-profiles.json", br#"{"profiles":[]}"#);
         put(dir, "hardware.json", b"{}");
         put(dir, "presets/Lead.json", b"{\"name\":\"Lead\"}");
         put(dir, "presets/Clean.json", b"{\"name\":\"Clean\"}");
+        put(
+            dir,
+            "block-presets/nam-0123.json",
+            br#"{"uri":"urn:pedalboard:nam"}"#,
+        );
         put(dir, "scenes/gig.json", b"{}");
         put(dir, "rigs/Lead.openrig", b"{}");
         put(dir, "loops/l1.wav", &[1u8; 5000]);
@@ -901,6 +937,8 @@ mod tests {
         );
         put(dir, "lv2/zam.lv2/manifest.ttl", b"ttl");
         put(dir, "lv2/hand.lv2/manifest.ttl", b"ttl");
+        put(dir, "lv2-state/files/0123456789abcdef/take.wav", b"made");
+        put(dir, "lv2-state/scratch/42-0/half.wav", b"scratch");
     }
 
     fn tree(dir: &Path) -> Vec<(String, Vec<u8>)> {
@@ -987,7 +1025,14 @@ mod tests {
             }]
         );
         assert_eq!(manifest.local_models, vec!["Mine/own.nam".to_string()]);
-        assert_eq!(manifest.count(Part::Presets), 2);
+        // Two presets, the block settings of one plugin and the file a
+        // plugin state names; never what a running plugin is making
+        assert_eq!(manifest.count(Part::Presets), 4);
+        assert!(manifest
+            .files
+            .iter()
+            .any(|f| f == "lv2-state/files/0123456789abcdef/take.wav"));
+        assert!(!manifest.files.iter().any(|f| f.contains("scratch")));
 
         // Restored on a fresh pedalboard: those are missing until downloaded
         let fresh = temp("needs-fresh");
@@ -1177,6 +1222,122 @@ mod tests {
     }
 
     #[test]
+    fn files_of_a_newer_version_are_left_out() {
+        // A newer OpenRig added a settings file, a folder and a whole part
+        let json = format!(
+            r#"{{"format":{FORMAT},"app_version":"9.0","created":"","arch":"x","parts":["settings","presets","sounds"],"files":["session.json","future.json","future-dir/a.json","presets/Lead.json","sounds/a.wav"]}}"#
+        );
+        let mut bytes = Vec::new();
+        {
+            let gz = flate2::write::GzEncoder::new(&mut bytes, flate2::Compression::fast());
+            let mut tar = tar::Builder::new(gz);
+            tar.append_data(
+                &mut file_header(json.len() as u64),
+                MANIFEST,
+                json.as_bytes(),
+            )
+            .unwrap();
+            for (path, data) in [
+                ("session.json", &b"new session"[..]),
+                ("future.json", b"{}"),
+                ("future-dir/a.json", b"{}"),
+                ("presets/Lead.json", b"lead"),
+                ("sounds/a.wav", b"wav"),
+            ] {
+                tar.append_data(&mut file_header(data.len() as u64), path, data)
+                    .unwrap();
+            }
+            tar.into_inner().unwrap().finish().unwrap();
+        }
+        let shown = read_manifest(bytes.as_slice()).unwrap();
+        assert_eq!(shown.parts, vec![Part::Settings, Part::Presets]);
+        assert_eq!(shown.files, vec!["session.json", "presets/Lead.json"]);
+
+        let dst = temp("newer");
+        put(&dst, "session.json", b"old session");
+        let staged = stage(&dst, bytes.as_slice()).unwrap();
+        assert_eq!(staged.files, shown.files);
+        apply_pending(&dst).unwrap();
+        assert_eq!(fs::read(dst.join("session.json")).unwrap(), b"new session");
+        assert_eq!(fs::read(dst.join("presets/Lead.json")).unwrap(), b"lead");
+        assert!(!dst.join("future.json").exists());
+        assert!(!dst.join("future-dir").exists());
+        assert!(!dst.join("sounds").exists());
+        fs::remove_dir_all(dst).unwrap();
+
+        // Still refused: a secret or an unsafe path, known or not
+        use tar::EntryType::Regular;
+        let e = refused(&crafted(
+            &["new/../../x"],
+            &[("new/../../x", Regular, b"x")],
+        ));
+        assert!(e.contains("Unsafe path"), "{e}");
+        let e = refused(&crafted(
+            &["tone3000.json"],
+            &[("tone3000.json", Regular, b"x")],
+        ));
+        assert!(e.contains("must not"), "{e}");
+    }
+
+    #[test]
+    fn plugin_state_files_follow_the_presets() {
+        // A backup made before plugin states had files: no lv2-state/
+        let json = format!(
+            r#"{{"format":{FORMAT},"app_version":"0.30.0","created":"","arch":"x","parts":["settings","presets","setlists","rigs","loops"],"files":["session.json","presets/Lead.json"]}}"#
+        );
+        let mut old = Vec::new();
+        {
+            let gz = flate2::write::GzEncoder::new(&mut old, flate2::Compression::fast());
+            let mut tar = tar::Builder::new(gz);
+            tar.append_data(
+                &mut file_header(json.len() as u64),
+                MANIFEST,
+                json.as_bytes(),
+            )
+            .unwrap();
+            for (path, data) in [
+                ("session.json", &b"old"[..]),
+                ("presets/Lead.json", b"lead"),
+            ] {
+                tar.append_data(&mut file_header(data.len() as u64), path, data)
+                    .unwrap();
+            }
+            tar.into_inner().unwrap().finish().unwrap();
+        }
+        let dst = temp("states");
+        let kept = "lv2-state/files/0123456789abcdef/take.wav";
+        put(&dst, kept, b"made");
+        put(&dst, "lv2-state/scratch/1-0/x.wav", b"scratch");
+        // Restored with the presets it goes with: the files of the states
+        // the replaced presets named go aside with them, for the undo
+        stage(&dst, old.as_slice()).unwrap();
+        apply_pending(&dst).unwrap();
+        assert_eq!(fs::read(dst.join("presets/Lead.json")).unwrap(), b"lead");
+        assert!(!dst.join("lv2-state").exists());
+        let undo = undo_manifest(&dst).unwrap();
+        assert_eq!(
+            undo.files
+                .iter()
+                .filter(|f| f.starts_with("lv2-state/"))
+                .count(),
+            1
+        );
+        stage_undo(&dst).unwrap();
+        apply_pending(&dst).unwrap();
+        assert_eq!(fs::read(dst.join(kept)).unwrap(), b"made");
+
+        // A new backup carries them to another pedal
+        let bytes = backup(&dst, Options::default());
+        let other = temp("states-other");
+        stage(&other, bytes.as_slice()).unwrap();
+        apply_pending(&other).unwrap();
+        assert_eq!(fs::read(other.join(kept)).unwrap(), b"made");
+        assert!(!other.join("lv2-state/scratch").exists());
+        fs::remove_dir_all(dst).unwrap();
+        fs::remove_dir_all(other).unwrap();
+    }
+
+    #[test]
     fn plugins_of_another_cpu_are_left_out() {
         let (src, dst) = (temp("src4"), temp("dst4"));
         sample(&src);
@@ -1237,13 +1398,5 @@ mod tests {
         assert!(left[0].to_string_lossy().contains("11-03"));
         assert!(dir.join("backups/other.tar.gz").exists());
         fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn sizes_read_well() {
-        assert_eq!(human_size(512), "512 B");
-        assert_eq!(human_size(1_400_000), "1.4 MB");
-        assert_eq!(human_size(820_000), "820 KB");
-        assert_eq!(human_size(2_300_000_000), "2.3 GB");
     }
 }

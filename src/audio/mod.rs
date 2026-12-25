@@ -1,11 +1,15 @@
 pub mod chain_switcher;
+mod click;
 pub mod dsp_pool;
 pub mod engine;
+pub mod eq_profiles;
 pub mod jack_client;
 pub mod latency;
 pub mod loop_files;
 pub mod looper;
+mod looper_monitor;
 pub mod master;
+pub mod metronome;
 pub mod routing;
 pub mod spectrum;
 pub mod split_chain;
@@ -14,9 +18,10 @@ pub mod tuner;
 
 pub use chain_switcher::{ChainControl, ChainSwitcher};
 pub use engine::AudioEngine;
-pub use looper::{Looper, LooperSettings};
+pub use looper::{Looper, LooperMonitor, LooperSettings};
+pub use metronome::{Metronome, MetronomeControl, MetronomeSettings};
 pub use split_chain::{ChainNode, SplitType};
-pub use tuner::{Tuner, TunerResult};
+pub use tuner::{Tuner, TunerDisplay, TunerResult, TunerSettings};
 
 /// Treat denormal floats as zero on this thread (audio, convolution worker):
 /// decaying tails (gate, filters, reverbs, IRs) otherwise fall into very slow

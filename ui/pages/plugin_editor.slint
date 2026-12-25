@@ -1,5 +1,5 @@
 import { PlotColors, Theme } from "../theme.slint";
-import { BlockFace, ParameterInfo, ModelChoice, FileSlot, ColorChoice, EqView, PlotHandle, Spectrum, DynView, DynLive, ScopeView, ScopeLive, StepView, StepLive } from "../types.slint";
+import { BlockFace, BlockSetting, ParameterInfo, ModelChoice, FileSlot, ColorChoice, EqView, PlotHandle, Spectrum, DynView, DynLive, ScopeView, ScopeLive, StepView, StepLive } from "../types.slint";
 import { EqGraph } from "../components/eq_graph.slint";
 import { PlotEvents } from "../components/plot.slint";
 import { DynamicsGraph } from "../components/dynamics_graph.slint";
@@ -11,6 +11,7 @@ import { PlateLed, PlateName, Screw } from "../components/plate.slint";
 import { Features } from "../features.slint";
 import { T3kMark, T3kPicture } from "../components/tone3000_brand.slint";
 import { VirtualKeyboard } from "../components/virtual_keyboard.slint";
+import { TextDialog } from "../components/text_dialog.slint";
 
 // Search in a long list of models (Rust: every word in the title or subtitle)
 export global ChoiceSearch {
@@ -399,6 +400,167 @@ component ChoiceSheet inherits Rectangle {
     }
 }
 
+// The settings a block can load: the user's saved ones (rename, delete)
+// then the plugin's factory ones. Tap a row to load it.
+component SettingsSheet inherits Rectangle {
+    in property <string> title;
+    in property <[BlockSetting]> settings;
+    callback chosen(int);                   // position in `settings`
+    callback save();
+    callback rename(string);
+    callback deleted(string);
+    callback close();
+
+    // Delete: the first press arms it, the second deletes
+    private property <int> armed: -1;
+    private property <length> row-height: 56px;
+
+    background: Theme.scrim;
+
+    TouchArea {
+        clicked => {
+            root.close();
+        }
+    }
+
+    Card {
+        x: (parent.width - self.width) / 2;
+        y: Theme.space-lg;
+        width: min(600px, parent.width - 2 * Theme.space-lg);
+        height: parent.height - 2 * Theme.space-lg;
+        background: Theme.surface-raised;
+
+        TouchArea { }
+
+        VerticalLayout {
+            padding: Theme.space-lg;
+            spacing: Theme.space-md;
+
+            HorizontalLayout {
+                spacing: Theme.space-sm;
+                Text {
+                    horizontal-stretch: 1;
+                    text: root.title;
+                    color: Theme.text-primary;
+                    font-size: Theme.font-title;
+                    font-weight: Theme.weight-semibold;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+                Button {
+                    horizontal-stretch: 0;
+                    width: 168px;
+                    icon: "save";
+                    text: "Save current";
+                    clicked => {
+                        root.save();
+                    }
+                }
+                Button {
+                    icon: "close";
+                    variant: "ghost";
+                    clicked => {
+                        root.close();
+                    }
+                }
+            }
+
+            if root.settings.length == 0: Text {
+                vertical-stretch: 1;
+                text: "No settings yet.\nSave the current one to load it in any preset.";
+                color: Theme.text-secondary;
+                font-size: Theme.font-body;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+                wrap: word-wrap;
+            }
+
+            if root.settings.length > 0: Flickable {
+                vertical-stretch: 1;
+                content-height: root.settings.length * root.row-height;
+                interactive: self.content-height > self.height;
+
+                for setting[k] in root.settings: Rectangle {
+                    y: k * root.row-height;
+                    height: root.row-height - 4px;
+                    border-radius: Theme.radius-md;
+                    background: row-ta.pressed ? Theme.surface-hover : transparent;
+
+                    row-ta := TouchArea {
+                        clicked => {
+                            root.armed = -1;
+                            root.chosen(k);
+                        }
+                    }
+
+                    HorizontalLayout {
+                        padding-left: Theme.space-md;
+                        padding-right: Theme.space-sm;
+                        spacing: Theme.space-sm;
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            alignment: center;
+                            spacing: 1px;
+                            Text {
+                                text: setting.name;
+                                color: Theme.text-primary;
+                                font-size: Theme.font-body;
+                                overflow: elide;
+                            }
+                            Text {
+                                text: (setting.user ? "SAVED" : "FACTORY") + (setting.detail != "" ? "  ·  " + setting.detail.to-uppercase() : "");
+                                color: setting.user ? Theme.accent : Theme.text-muted;
+                                font-size: Theme.font-caption;
+                                font-weight: Theme.weight-semibold;
+                                letter-spacing: 0.8px;
+                                overflow: elide;
+                            }
+                        }
+                        if setting.user: VerticalLayout {
+                            alignment: center;
+                            Button {
+                                width: Theme.touch-target;
+                                icon: "edit";
+                                variant: "ghost";
+                                clicked => {
+                                    root.armed = -1;
+                                    root.rename(setting.name);
+                                }
+                            }
+                        }
+                        if setting.user: VerticalLayout {
+                            alignment: center;
+                            Button {
+                                width: root.armed == k ? 120px : Theme.touch-target;
+                                icon: "trash";
+                                text: root.armed == k ? "Delete" : "";
+                                variant: root.armed == k ? "danger" : "ghost";
+                                clicked => {
+                                    if (root.armed == k) {
+                                        root.armed = -1;
+                                        root.deleted(setting.name);
+                                    } else {
+                                        root.armed = k;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Disarms by itself
+    Timer {
+        interval: 4s;
+        running: root.armed >= 0;
+        triggered => {
+            root.armed = -1;
+        }
+    }
+}
+
 // Plugin parameter editor: header with bypass + scrollable grid of controls
 // generated from the plugin's parameter list.
 export component PluginEditor {
@@ -454,6 +616,14 @@ export component PluginEditor {
     in property <string> preset-name: "";
     in property <[ModelChoice]> packs: [];          // tones the block can load
     in property <bool> packs-pictures: false;       // some of them have a picture
+    in property <bool> trails-available: false;     // the block holds a tail (delay, reverb)
+    in property <bool> trails: false;               // bypassed, its tail rings out
+    callback trails-toggled(bool);
+    in property <bool> pedal-available: false;      // a control of the block is a pedal (a wah's)
+    in property <string> pedal-midi: "";            // its controller ("CC 1"), "" for none
+    in property <bool> pedal-expression-set: false; // an expression pedal is set in Settings → MIDI
+    in property <bool> pedal-auto: false;           // on when the pedal moves, off at rest heel down
+    callback pedal-auto-toggled(bool);
     in property <[ColorChoice]> colors: [];         // block palette
     in property <string> color: "";                 // colour of this block ("" = default)
     in property <color> color-value;
@@ -461,15 +631,19 @@ export component PluginEditor {
     in property <string> models-dir: "";
     // Files of an LV2 plugin (NAM LV2, Ratatouille…), one card each
     in property <[FileSlot]> file-slots: [];
-    // Presets the plugin's bundle ships; `file` is their position
-    in property <[ModelChoice]> factory-presets: [];
+    // Settings it can load: saved ones, then the plugin's factory ones
+    in property <[BlockSetting]> settings: [];
+    in property <string> settings-summary: "";      // "2 saved · 12 from the plugin"
 
     callback parameter-changed(int, float); // LV2 param index, value
     callback bypass-toggled();
     callback models-requested();            // refresh `models` before showing them
     callback model-chosen(string);          // "" unloads the model
     callback browse-tone3000();
-    callback factory-preset-chosen(int);
+    callback setting-chosen(int);           // position in `settings`
+    callback setting-saved(string);         // name
+    callback setting-renamed(string, string); // name, new name
+    callback setting-deleted(string);       // name
     callback slot-files-requested(string);  // refresh `packs` with what a slot can load
     callback slot-file-chosen(string, string); // parameter, file ("" clears it)
     // MIDI learn: tap MIDI, then touch a control and move a controller
@@ -501,7 +675,18 @@ export component PluginEditor {
     private property <length> header-height: root.short ? 56px : 72px;
     private property <length> card-height: root.short ? 52px : 64px;
     private property <length> card-pad: root.short ? 4px : Theme.space-sm;
-    private property <int> cards: (root.uses-file ? 1 : 0) + (root.factory-presets.length > 0 ? 1 : 0) + root.file-slots.length;
+    // Every card between the header and the face, in the layout's order:
+    // a card added there is counted here, or the face is shorter than
+    // the room below and its last row of controls is cut
+    private property <int> cards: (root.uses-file ? 1 : 0) + (root.has-settings ? 1 : 0)
+        + (root.trails-available ? 1 : 0) + (root.pedal-available ? 1 : 0) + root.file-slots.length;
+    // The MIDI learn panel: its bar, and the range of a learned control
+    private property <length> learn-height: !root.midi-learning ? 0
+        : 44px + (root.midi-learn-target != -2 && root.midi-learn-assigned ? Theme.touch-target + 4px : 0)
+        + root.vgap;
+    // Anything to save: values or files
+    private property <bool> has-settings: root.instance-id >= 0
+        && (root.parameters.length > 0 || root.uses-file || root.file-slots.length > 0);
     private property <bool> has-graph: root.step.shown || root.scope.shown || root.dyn.shown || root.eq.shown;
     private property <bool> faced: root.face.look != "";
     private property <bool> signature: root.face.look == "signature";
@@ -513,26 +698,34 @@ export component PluginEditor {
     private property <length> plate-pad: root.short ? Theme.space-md : Theme.space-lg;
     // Height left for the graph (and its bar) and the parameters
     private property <length> room: root.height - 2 * root.pad - root.header-height - root.vgap
-        - root.cards * (root.card-height + root.vgap)
+        - root.cards * (root.card-height + root.vgap) - root.learn-height
         - (root.signature ? 2 * root.plate-pad + (root.short ? 22px : 40px) + root.vgap : 0);
     private property <length> graph-bar: 28px;
-    private property <length> graph-fit: min(240px, root.height * 0.36,
-        root.room - root.graph-bar - 2 * root.vgap - 112px);
-    // 0: shown when there is room, 1: shown, 2: hidden (bar on short screens)
-    private property <int> graph-choice: 0;
-    private property <bool> graph-open: !root.short || root.faced || root.graph-choice == 1
-        || (root.graph-choice == 0 && root.graph-fit >= 96px);
-    // Tall screens: the graph leaves room for two whole rows of controls
-    // (one when there are no more), so a paged grid shows whole rows
+    // The bar that shows or hides the graph: short screens, plain panels
+    private property <length> bar-room: root.short && !root.faced ? root.graph-bar + root.vgap : 0;
+    // The graph takes what is left above the controls it leaves room for:
+    // one row on short screens; two on tall ones (one when there are no
+    // more), so a paged grid shows whole rows, else one
     private property <int> param-rows: ceil(root.parameters.length / root.columns);
     private property <length> rows-room: min(2, max(1, root.param-rows)) * (110px + root.gap) - root.gap;
-    private property <length> graph-height: root.short ? max(96px, root.graph-fit)
-        : max(120px, min(240px, root.height * 0.36, root.room - root.vgap - root.rows-room));
+    private property <length> graph-room: root.room - root.bar-room - root.vgap;
+    private property <length> graph-height: root.short ? min(240px, root.height * 0.36, root.graph-room - 112px)
+        : max(min(240px, root.height * 0.36, root.graph-room - root.rows-room), min(120px, root.graph-room - 110px));
+    // Under its smallest legible height the graph stays closed: the
+    // controls come first
+    private property <bool> graph-fits: root.graph-height >= (root.short ? 96px : 120px);
+    // Hidden with its bar (short screens), else shown when it fits
+    private property <bool> graph-hidden: false;
+    private property <bool> graph-open: root.graph-fits && (!root.short || root.faced || !root.graph-hidden);
     private property <int> picker-pos: -1;  // position in `parameters` of the open enum picker
     in-out property <bool> model-picker-open: false;
     private property <bool> preset-picker-open: false;
     private property <int> slot-picking: -1;   // file slot whose picker is open
-    private property <bool> factory-picker-open: false;
+    private property <bool> settings-open: false;
+    // Naming a setting: "save", "rename" (of `renaming`), "" when not
+    private property <string> naming: "";
+    private property <string> renaming: "";
+    private property <string> setting-name: "";
     private property <bool> color-picker-open: false;
 
     width: 100%;
@@ -947,8 +1140,8 @@ export component PluginEditor {
             }
         }
 
-        // ---------------- Presets of the plugin's bundle ----------------
-        if root.factory-presets.length > 0: Card {
+        // ---------------- Settings: saved and factory ----------------
+        if root.has-settings: Card {
             height: root.card-height;
             HorizontalLayout {
                 padding: root.card-pad;
@@ -960,13 +1153,13 @@ export component PluginEditor {
                     alignment: center;
                     spacing: 2px;
                     Text {
-                        text: "FACTORY SETTINGS";
+                        text: "SETTINGS";
                         color: Theme.text-muted;
                         font-size: Theme.font-small;
                         font-weight: Theme.weight-semibold;
                     }
                     Text {
-                        text: root.factory-presets.length == 1 ? "1 setting from the plugin" : root.factory-presets.length + " settings from the plugin";
+                        text: root.settings-summary;
                         color: Theme.text-secondary;
                         font-size: Theme.font-body;
                         overflow: elide;
@@ -976,10 +1169,103 @@ export component PluginEditor {
                 Button {
                     horizontal-stretch: 0;
                     width: 110px;
-                    text: "Load";
-                    enabled: root.instance-id >= 0;
+                    icon: "save";
+                    text: "Save";
                     clicked => {
-                        root.factory-picker-open = true;
+                        root.setting-name = "";
+                        root.naming = "save";
+                    }
+                }
+                Button {
+                    horizontal-stretch: 0;
+                    width: 110px;
+                    text: "Load";
+                    clicked => {
+                        root.settings-open = true;
+                    }
+                }
+            }
+        }
+
+        // ---------------- Trails: the tail once switched off ----------------
+        if root.trails-available: Card {
+            height: root.card-height;
+            HorizontalLayout {
+                padding: root.card-pad;
+                padding-left: Theme.space-lg;
+                spacing: Theme.space-sm;
+
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    alignment: center;
+                    spacing: 2px;
+                    Text {
+                        text: "TRAILS";
+                        color: Theme.text-muted;
+                        font-size: Theme.font-small;
+                        font-weight: Theme.weight-semibold;
+                    }
+                    Text {
+                        text: root.trails ? "Switched off, its tail rings out"
+                            : "Switched off, it goes quiet at once";
+                        color: Theme.text-secondary;
+                        font-size: Theme.font-body;
+                        overflow: elide;
+                    }
+                }
+
+                VerticalLayout {
+                    alignment: center;
+                    Toggle {
+                        checked: root.trails;
+                        enabled: root.instance-id >= 0;
+                        toggled(on) => {
+                            root.trails-toggled(on);
+                        }
+                    }
+                }
+            }
+        }
+
+        // ---------------- Pedal: expression pedal and auto on / off ----------------
+        if root.pedal-available: Card {
+            height: root.card-height;
+            HorizontalLayout {
+                padding: root.card-pad;
+                padding-left: Theme.space-lg;
+                spacing: Theme.space-sm;
+
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    alignment: center;
+                    spacing: 2px;
+                    Text {
+                        text: "PEDAL" + (root.pedal-midi != "" ? "  ·  " + root.pedal-midi : "");
+                        color: Theme.text-muted;
+                        font-size: Theme.font-small;
+                        font-weight: Theme.weight-semibold;
+                        overflow: elide;
+                    }
+                    Text {
+                        text: root.pedal-midi == "" && !root.pedal-expression-set
+                            ? "No expression pedal: set its CC in Settings → MIDI"
+                            : root.pedal-midi == "" ? "No controller: learn one with MIDI"
+                            : root.pedal-auto ? "Auto on / off: on when it moves, off at rest heel down"
+                            : "Auto on / off: off";
+                        color: Theme.text-secondary;
+                        font-size: Theme.font-body;
+                        overflow: elide;
+                    }
+                }
+
+                VerticalLayout {
+                    alignment: center;
+                    Toggle {
+                        checked: root.pedal-auto;
+                        enabled: root.instance-id >= 0;
+                        toggled(on) => {
+                            root.pedal-auto-toggled(on);
+                        }
                     }
                 }
             }
@@ -1073,7 +1359,7 @@ export component PluginEditor {
 
                 // ---------------- EQ curve, level curve or scope ----------------
                 // Short screens: a bar shows or hides it
-                if root.short && root.has-graph && !root.faced: Rectangle {
+                if root.short && root.has-graph && !root.faced && root.graph-fits: Rectangle {
                     height: root.graph-bar;
                     border-radius: Theme.radius-md;
                     background: graph-ta.pressed ? Theme.surface-hover : Theme.surface;
@@ -1108,7 +1394,7 @@ export component PluginEditor {
                     }
                     graph-ta := TouchArea {
                         clicked => {
-                            root.graph-choice = root.graph-open ? 2 : 1;
+                            root.graph-hidden = root.graph-open;
                         }
                     }
                 }
@@ -1616,15 +1902,50 @@ export component PluginEditor {
         }
     }
 
-    if root.factory-picker-open: ChoiceSheet {
-        title: "Factory settings";
-        choices: root.factory-presets;
-        chosen(file) => {
-            root.factory-preset-chosen(file.to-float());
-            root.factory-picker-open = false;
+    if root.settings-open: SettingsSheet {
+        title: "Settings: " + root.plugin-name;
+        settings: root.settings;
+        chosen(position) => {
+            root.setting-chosen(position);
+            root.settings-open = false;
+        }
+        save => {
+            root.setting-name = "";
+            root.naming = "save";
+        }
+        rename(name) => {
+            root.renaming = name;
+            root.setting-name = name;
+            root.naming = "rename";
+        }
+        deleted(name) => {
+            root.setting-deleted(name);
         }
         close => {
-            root.factory-picker-open = false;
+            root.settings-open = false;
+        }
+    }
+
+    if root.naming != "": TextDialog {
+        title: root.naming == "save" ? "Save settings" : "Rename " + root.renaming;
+        hint: root.naming == "save"
+            ? "Any " + root.plugin-name + " block can then load them, in any preset. A saved setting of the same name is replaced."
+            : "Renamed for every " + root.plugin-name + " block.";
+        placeholder: "Setting name";
+        submit-label: root.naming == "save" ? "Save" : "Rename";
+        text <=> root.setting-name;
+        submit(name) => {
+            if (name != "") {
+                if (root.naming == "save") {
+                    root.setting-saved(name);
+                } else {
+                    root.setting-renamed(root.renaming, name);
+                }
+            }
+            root.naming = "";
+        }
+        cancel => {
+            root.naming = "";
         }
     }
 

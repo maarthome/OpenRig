@@ -4,6 +4,7 @@
 //! creators.
 
 use pedalboard::sync::{CondvarExt, MutexExt};
+use pedalboard::ui::text::plural;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -12,7 +13,6 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use slint::{ComponentHandle, Image, Model as _, Rgba8Pixel, SharedPixelBuffer, SharedString};
 use tracing::{debug, error, warn};
 
-use pedalboard::audio::ChainNode;
 use pedalboard::plugins::scanner::{self, FileBlock, FileKind};
 use pedalboard::state::AppState;
 use pedalboard::tone3000::images;
@@ -20,7 +20,7 @@ use pedalboard::tone3000::library::{self, Filter, List, Model, Tone};
 use pedalboard::tone3000::limiter;
 use pedalboard::tone3000::{self, AuthError, ConnectEvent, Connection, DeviceCode, Settings};
 
-use crate::{model, spawn, App, Features, T3kModel, T3kTone, View};
+use crate::{job, model, spawn, App, Features, T3kModel, T3kTone, View};
 
 /// Tab index of the search results, after the lists
 const SEARCH_TAB: usize = List::ALL.len();
@@ -541,17 +541,9 @@ pub fn setup(app: &App, state: &Arc<AppState>) {
 fn tone_detail(tone: &Tone) -> String {
     if tone.format == "ir" {
         let count = tone.irs_count.max(tone.models_count);
-        return if count == 1 {
-            "1 IR".into()
-        } else {
-            format!("{count} IRs")
-        };
+        return plural(count, "IR");
     }
-    let count = if tone.models_count == 1 {
-        "1 model".to_string()
-    } else {
-        format!("{} models", tone.models_count)
-    };
+    let count = plural(tone.models_count, "model");
     let a1 = tone.a1_models_count + tone.custom_models_count > 0;
     let a2 = tone.a2_models_count > 0;
     match (a1, a2) {
@@ -856,11 +848,10 @@ fn download_worker(weak: slint::Weak<App>, shared: Arc<Shared>) {
 
 /// What to tell once the queue is empty
 fn download_summary(downloads: &Downloads) -> Option<String> {
-    let plural = |n: usize| if n == 1 { "" } else { "s" };
     let done = downloads.done;
     match (done, downloads.failed, &downloads.last_error) {
         (0, 0, _) => None,
-        (n, 0, _) => Some(format!("Downloaded {n} model{}", plural(n))),
+        (n, 0, _) => Some(format!("Downloaded {}", plural(n, "model"))),
         (n, f, Some(e)) => Some(format!("Downloaded {n} of {}: {e}", n + f)),
         (n, f, None) => Some(format!("Downloaded {n} of {}", n + f)),
     }
@@ -908,13 +899,9 @@ fn setup_library(app: &App, shared: &Arc<Shared>) {
     let state = shared.clone();
     app.on_t3k_open(move |target_id| {
         let Some(app) = weak.upgrade() else { return };
-        let uri =
-            usize::try_from(target_id)
-                .ok()
-                .and_then(|id| match state.state.chain().find(id) {
-                    Some(ChainNode::Plugin { uri, .. }) => Some(uri.clone()),
-                    _ => None,
-                });
+        let uri = usize::try_from(target_id)
+            .ok()
+            .and_then(|id| state.state.plugin_uri(id));
         let block = uri.as_deref().and_then(scanner::file_block);
         let filters = gear_filters(block);
         app.set_t3k_gear_ids(model(
@@ -978,9 +965,8 @@ fn setup_library(app: &App, shared: &Arc<Shared>) {
         }
         let generation = state.list_generation.fetch_add(1, Ordering::Relaxed) + 1;
 
-        let weak = app.as_weak();
         let shared = state.clone();
-        let started = spawn("t3k-list", move || {
+        let work = move |weak: &slint::Weak<App>| {
             let filter = Filter {
                 gear: gear.as_deref(),
                 format,
@@ -992,31 +978,34 @@ fn setup_library(app: &App, shared: &Arc<Shared>) {
             });
             let revoked = matches!(result, Err(AuthError::Revoked));
             if revoked {
-                fail(&weak, &shared, AuthError::Revoked);
+                fail(weak, &shared, AuthError::Revoked);
             }
-            let state = shared.clone();
-            let _ = weak.upgrade_in_event_loop(move |app| {
-                if state.list_generation.load(Ordering::Relaxed) != generation {
-                    return;
-                }
-                app.set_t3k_loading(false);
+            (result, revoked)
+        };
+        let state = state.clone();
+        job(&app, "t3k-list", work, move |app, done| {
+            if state.list_generation.load(Ordering::Relaxed) != generation {
+                return;
+            }
+            app.set_t3k_loading(false);
+            let Some((result, revoked)) = done else {
+                app.set_t3k_list_error("Cannot load the list now".into());
+                return;
+            };
+            {
                 match result {
                     Ok(page) => {
                         let mut library = state.library.locked();
                         library.page = page.page;
                         library.tones.extend(page.tones);
                         app.set_t3k_has_more(page.has_more);
-                        show_tones(&app, &state, &library);
+                        show_tones(app, &state, &library);
                     }
                     Err(e) if !revoked => app.set_t3k_list_error(e.to_string().into()),
                     Err(_) => {}
                 }
-            });
+            }
         });
-        if !started {
-            app.set_t3k_loading(false);
-            app.set_t3k_list_error("Cannot load the list now".into());
-        }
     });
 
     let weak = app.as_weak();
@@ -1062,41 +1051,41 @@ fn setup_library(app: &App, shared: &Arc<Shared>) {
         }
         let generation = state.tone_generation.fetch_add(1, Ordering::Relaxed) + 1;
 
-        let weak = app.as_weak();
         let shared = state.clone();
-        let started = spawn("t3k-models", move || {
+        let work = move |weak: &slint::Weak<App>| {
             let result = shared.call(|token| library::models(token, &tone));
             let revoked = matches!(result, Err(AuthError::Revoked));
             if revoked {
-                fail(&weak, &shared, AuthError::Revoked);
+                fail(weak, &shared, AuthError::Revoked);
             }
-            let state = shared.clone();
-            let _ = weak.upgrade_in_event_loop(move |app| {
-                if state.tone_generation.load(Ordering::Relaxed) != generation {
-                    return;
-                }
-                app.set_t3k_models_loading(false);
-                match result {
-                    Ok(models) => {
-                        let mut library = state.library.locked();
-                        library.models = models;
-                        // A single model to get: ticked already
-                        if let [model] = library.models.as_slice() {
-                            if downloadable(&state, &library, model) {
-                                let id = model.id;
-                                library.selected.insert(id);
-                            }
-                        }
-                        show_models(&app, &state, &library);
-                    }
-                    Err(e) if !revoked => crate::show_status(&app, e.to_string().into()),
-                    Err(_) => {}
-                }
-            });
-        });
-        if !started {
+            (result, revoked)
+        };
+        let state = state.clone();
+        job(&app, "t3k-models", work, move |app, done| {
+            if state.tone_generation.load(Ordering::Relaxed) != generation {
+                return;
+            }
             app.set_t3k_models_loading(false);
-        }
+            let Some((result, revoked)) = done else {
+                return;
+            };
+            match result {
+                Ok(models) => {
+                    let mut library = state.library.locked();
+                    library.models = models;
+                    // A single model to get: ticked already
+                    if let [model] = library.models.as_slice() {
+                        if downloadable(&state, &library, model) {
+                            let id = model.id;
+                            library.selected.insert(id);
+                        }
+                    }
+                    show_models(app, &state, &library);
+                }
+                Err(e) if !revoked => crate::show_status(app, e.to_string().into()),
+                Err(_) => {}
+            }
+        });
     });
 
     let weak = app.as_weak();

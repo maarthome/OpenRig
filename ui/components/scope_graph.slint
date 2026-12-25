@@ -3,10 +3,18 @@ import { Features } from "../features.slint";
 import { Spectrum, ScopeView, ScopeLive } from "../types.slint";
 import { BlockHandle, BlockPlot, Caption, DbLabels, FreqGrid, InOut, Plot, PlotPath, Tag } from "plot.slint";
 
-// What a delay, reverb, drive, modulation or cabinet block does to the sound:
-// a delay's echoes across, which drag (time, feedback), a drive's response
-// at its settings, and measured on what goes through, in (grey) and out
-// (block colour): its level over the last seconds or its spectrum.
+// What a delay, reverb, drive, modulation, cabinet, filter or pitch block does
+// to the sound: a delay's echoes across, which drag (time, feedback), a
+// modulation's LFO cycles on the tempo (rate, depth), a reverb's decay (time,
+// pre-delay), a filter's cutoff (frequency, resonance) on its response, a
+// wah's or envelope filter's sweep (its ends, the pedal, the resonance) with
+// its peak where it is now, the
+// strings a pitch shifter retunes (shift), a drive's response at its
+// settings with its tone knobs (bass, mid, treble) and its transfer (how loud
+// it gets played harder, beside a clean gain), and measured on what goes
+// through, in
+// (grey) and out (block colour): its level over the last seconds or its
+// spectrum.
 export component ScopeGraph inherits Rectangle {
     in property <ScopeView> scope;
     in property <ScopeLive> live;
@@ -45,6 +53,30 @@ export component ScopeGraph inherits Rectangle {
             accent: root.line;
             colors: root.colors;
         }
+        if root.scope.left == "transfer": Rectangle {
+            PlotPath {
+                commands: root.scope.transfer-clean;
+                stroke: root.colors.muted;
+                stroke-width: 1px;
+            }
+            PlotPath {
+                commands: root.scope.transfer;
+                stroke: root.line;
+                stroke-width: 2px;
+            }
+            Tag {
+                x: 4px;
+                y: 4px;
+                text: "out";
+                colors: root.colors;
+            }
+            Tag {
+                x: parent.width - self.width - 4px;
+                y: parent.height - self.height - 4px;
+                text: "in";
+                colors: root.colors;
+            }
+        }
     }
 
     wide := BlockPlot {
@@ -54,7 +86,7 @@ export component ScopeGraph inherits Rectangle {
         height: root.side;
         colors: root.colors;
 
-        if root.scope.right == "spectrum": Rectangle {
+        if root.scope.right == "spectrum" || root.scope.right == "sweep": Rectangle {
             FreqGrid {
                 labels: true;
                 colors: root.colors;
@@ -71,19 +103,124 @@ export component ScopeGraph inherits Rectangle {
                 stroke-width: 2px;
             }
         }
+        // A wah's or envelope filter's sweep: the band it moves along, its
+        // travel so far along the top, and its peak where it is now
+        if root.scope.right == "sweep": Rectangle {
+            private property <float> low: min(root.scope.sweep-from, root.scope.sweep-to);
+            private property <float> high: max(root.scope.sweep-from, root.scope.sweep-to);
+            private property <float> now: root.live.cursor-shown ? root.live.cursor : root.scope.sweep-from;
+            Rectangle {
+                x: parent.low * wide.width;
+                width: (parent.high - parent.low) * wide.width;
+                background: root.line.with-alpha(0.07);
+            }
+            for edge in [root.scope.sweep-from, root.scope.sweep-to]: Rectangle {
+                x: edge * wide.width;
+                width: 1px;
+                background: root.colors.grid-strong;
+            }
+            Rectangle {
+                x: parent.low * wide.width;
+                // Level with the handles on its ends (SWEEP_ENDS in scope_ui)
+                y: wide.height * 0.08 - 2px;
+                width: (parent.high - parent.low) * wide.width;
+                height: 4px;
+                background: root.colors.grid;
+            }
+            Rectangle {
+                x: min(root.scope.sweep-from, parent.now) * wide.width;
+                y: wide.height * 0.08 - 2px;
+                width: abs(parent.now - root.scope.sweep-from) * wide.width;
+                height: 4px;
+                background: root.line;
+            }
+            PlotPath {
+                commands: root.live.peak-fill;
+                fill: root.line.with-alpha(0.16);
+            }
+            PlotPath {
+                commands: root.live.peak;
+                stroke: root.line;
+                stroke-width: 2px;
+            }
+            // Its frequency, beside it halfway down (the pedal's handle
+            // stands on the peak)
+            if root.live.peak-text != "": Tag {
+                x: parent.now * wide.width + self.width + 10px < wide.width
+                    ? parent.now * wide.width + 6px : parent.now * wide.width - self.width - 6px;
+                y: (wide.height - self.height) / 2;
+                text: root.live.peak-text;
+                text-color: root.line;
+                colors: root.colors;
+            }
+        }
+        // A reverb that swells in: the level its swell lets through now,
+        // as a bar up the left edge
+        if root.scope.right == "decay" && root.live.swell-shown: Rectangle {
+            Rectangle {
+                x: 0;
+                width: 5px;
+                background: root.colors.grid;
+            }
+            Rectangle {
+                x: 0;
+                y: (1 - root.live.swell) * wide.height;
+                width: 5px;
+                height: root.live.swell * wide.height;
+                background: root.line;
+            }
+            Tag {
+                x: 9px;
+                y: 4px;
+                text: "swell " + round(root.live.swell * 100) + " %";
+                text-color: root.live.swell > 0 ? root.line : root.colors.muted;
+                colors: root.colors;
+            }
+        }
         if root.scope.right == "history": InOut {
             input: root.live.history-in;
             output: root.live.history-out;
             accent: root.line;
             colors: root.colors;
         }
+        // The tempo's beats, bars stronger; a pitch shifter's frets, octaves
+        // stronger
+        for beat in root.scope.beats: Rectangle {
+            x: beat.x * wide.width;
+            width: 1px;
+            background: beat.bar ? root.colors.grid-strong : root.colors.grid;
+        }
+        // An LFO's cycles or a reverb's decay: the main line in the block's
+        // colour, the others (right channel, low and high bands) grey
+        for curve in root.scope.curves: PlotPath {
+            commands: curve.path;
+            stroke: curve.main ? root.line : root.colors.muted;
+            stroke-width: curve.main ? 2px : 1.5px;
+        }
+        for curve in root.scope.curves: Tag {
+            visible: curve.label != "";
+            x: min(wide.width - self.width - 4px, max(4px, curve.label-x * wide.width - self.width / 2));
+            // Its row away from the edge it sits on: up from the bottom,
+            // down from the top
+            y: min(wide.height - self.height - 4px, max(4px, (1 - curve.y) * wide.height - self.height - 4px))
+                + (curve.y < 0.5 ? -1 : 1) * curve.row * (self.height + 2px);
+            text: curve.label;
+            text-color: curve.main ? root.line : root.colors.muted;
+            colors: root.colors;
+        }
+        // Where the LFO is now, in its first cycle, or the sweep's filter
+        if (root.scope.right == "cycle" || root.scope.right == "sweep") && root.live.cursor-shown: Rectangle {
+            x: root.live.cursor * wide.width;
+            width: 1px;
+            background: root.line.with-alpha(0.6);
+        }
+        if root.scope.span != "": Tag {
+            x: wide.width - self.width - 6px;
+            y: wide.height - self.height - 6px;
+            text: root.scope.span;
+            colors: root.colors;
+        }
         if root.scope.right == "echoes": Rectangle {
-            // The tempo's beats, bars stronger
-            for beat in root.scope.echo-beats: Rectangle {
-                x: beat.x * wide.width;
-                width: 1px;
-                background: beat.bar ? root.colors.grid-strong : root.colors.grid;
-            }
             // Each echo's tail, fading until the next one
             // Ping-pong: the left lane above, the right one below
             if root.scope.echo-lanes: Rectangle {
@@ -115,38 +252,33 @@ export component ScopeGraph inherits Rectangle {
                 height: tap.height * wide.height;
                 background: i == 0 ? root.colors.muted : root.line;
             }
-            if root.scope.echo-span != "": Tag {
-                x: wide.width - self.width - 6px;
-                y: wide.height - self.height - 6px;
-                text: root.scope.echo-span;
-                colors: root.colors;
-            }
         }
         // The kind, and what the fills are (top right over the echoes,
-        // which fade to the right)
+        // which fade to the right, and over the cycles and the decay, which
+        // start on the left)
         Caption {
-            x: root.scope.right == "echoes" ? wide.width - self.width - 6px : 6px;
-            y: root.scope.right == "echoes" ? 6px : wide.height - self.height - 6px;
+            // Top right where echoes and decays fall away; an LFO peaks all
+            // along the top, so its caption goes under the troughs
+            private property <bool> timed: root.scope.right == "echoes" || root.scope.right == "decay"
+                || root.scope.right == "pitch";
+            x: self.timed ? wide.width - self.width - 6px : 6px;
+            y: self.timed ? 6px : wide.height - self.height - 6px;
             text: root.scope.kind + (root.scope.summary == "" ? "" : "  ·  " + root.scope.summary);
-            input: root.scope.right == "" ? "" : root.scope.right == "echoes" ? "dry" : "in";
+            input: root.scope.right == "" || root.scope.right == "cycle" || root.scope.right == "decay"
+                || root.scope.right == "pitch" ? ""
+                : root.scope.right == "echoes" ? "dry" : "in";
             output: root.scope.right == "echoes" ? "echoes" : "out";
             accent: root.line;
             colors: root.colors;
         }
     }
 
-    // A delay's first echo (time, across) and second (feedback, up and down)
-    BlockHandle {
-        handle: root.scope.echo-feedback;
-        accent: root.line;
-        colors: root.colors;
-        plot-x: wide.x;
-        plot-y: wide.y;
-        plot-width: wide.width;
-        plot-height: wide.height;
-    }
-    BlockHandle {
-        handle: root.scope.echo-time;
+    // What the controls set: a delay's first echo (time, across) and second
+    // (feedback, up and down), an LFO's first cycle (rate) and depth, a
+    // reverb's decay and pre-delay, a filter's cutoff, a shift, a drive's
+    // tone knobs (up and down)
+    for plotted in root.scope.handles: BlockHandle {
+        handle: plotted;
         accent: root.line;
         colors: root.colors;
         plot-x: wide.x;

@@ -28,7 +28,8 @@ In the JACK callback, for each period:
    replaces it); a **Send** block adds the signal at its place to one of 4
    **send buses**, while the signal carries on. Both are mono or stereo like
    the path at that point.
-3. The **looper** plays and records on the main mix only.
+3. The **looper** plays and records on the main mix only. The
+   **metronome** clicks on the main mix after it (never recorded).
 4. The **output router** fills each output from the main mix, a send bus
    or an input passed straight through, with level, balance, mute, solo and
    polarity. Every change is ramped over 10 ms; a change of source fades the
@@ -37,7 +38,7 @@ In the JACK callback, for each period:
    **limiter**, after the level and before the meters. A stereo pair shares
    one limiter, so the image does not move.
 
-While the tuner mutes, the returns and the inputs passed straight through
+While the tuner mutes (open, with its Mute switch on), the returns and the inputs passed straight through
 are silent too. During a preset crossfade, the old chain's sends fade out
 with its sound and the new chain's sends fade in. A send in the unselected
 branch of an A/B split is silent, as that branch is not processed. Level,
@@ -46,8 +47,9 @@ of bus or input fades out, switches, then fades in.
 
 ## Output EQ and limiter
 
-They set how the rig sounds on a given system, whatever the preset. Open
-them from **EQ** or **LIMIT** on an output card.
+They set how the rig sounds on a given system, whatever the preset: the
+global EQ. Open them from **EQ** or **LIMIT** on an output card (⋮ →
+Routing & EQ).
 
 - The **EQ** has 6 bands: low cut, low shelf, mid 1, mid 2, high shelf and
   high cut. The cuts are 12 dB/octave. The responses are those of the RBJ
@@ -65,6 +67,48 @@ them from **EQ** or **LIMIT** on an output card.
   realign them.
 - The **GR** meter under each output shows how much the limiter takes off.
 - Turning the EQ, a band or the limiter on or off fades over 10 ms.
+
+### EQ profiles
+
+An output EQ can be saved under a name ("Club PA", "Headphones") and
+recalled in one tap on any output, from the **PROFILES** row of the EQ
+panel. **SAVE** names the EQ of the output edited (an existing name, case
+aside, updates that profile); the pencil lists the profiles to rename or
+delete them.
+
+- A profile is a shared library entry, not tied to the output it was saved
+  from.
+- It holds the six bands only. The limiter is left out: its ceiling depends
+  on the device after the output, not on the speaker's voicing.
+- Recalling copies the bands into the output's EQ and turns the EQ on. The
+  output keeps no link to the profile, so renaming, changing or deleting a
+  profile never changes what an output plays.
+- The profile lit in the row is the first one whose bands equal the
+  output's, while its EQ is on. It is worked out, not stored: after a
+  change, no profile is lit, and SAVE offers the name of the profile last
+  recalled or saved.
+
+They are kept in `eq-profiles.json` in the data directory, written
+atomically on each save, rename or delete, and backed up with the
+settings:
+
+```json
+{
+  "profiles": [
+    { "name": "Club PA",
+      "eq": { "on": true,
+              "low_cut": { "on": true, "freq": 90.0 },
+              "mid_1": { "on": true, "freq": 400.0, "gain_db": -3.0, "q": 1.4 } } }
+  ]
+}
+```
+
+`eq` has the fields of a strip's `eq` (below), with the same defaults;
+its `on` is not used. Names are trimmed, at most 40 characters, and unique
+case aside. A profile that cannot be read, without a name, with a value
+that is not a finite number, or with the name of one before it is left out
+with a warning, and the others are kept; a file that is not JSON loads as no
+profiles (as `routing.json` does) and is replaced on the next save.
 
 All of this runs without allocation or locks: the inputs and buses are
 arrays on the stack or buffers sized when JACK's buffer size changes, and
@@ -142,7 +186,17 @@ on a larger interface still loads.
 Some blocks are late: an LV2 plugin reports how many frames on its
 `lv2:reportsLatency` control output (a lookahead compressor, a pitch
 shifter, a linear-phase EQ), and the limiter looks 1 ms ahead. The value is
-read after every period, so a plugin can change it at any time.
+read after every period, so a plugin can change it at any time (OR Flanger:
+0 in BBD mode, 5 ms in thru-zero).
+
+A block is run once on silence when the chain is built, after its saved
+parameters, files and bypass are set: its latency is the one of those
+settings, and the delays that match it start there. A plugin whose mode
+changes its latency is expected to report the new value from the period
+its own crossfade starts in; the matching delays then fade with it, over
+the same 10 ms, and the paths stay in step through the change. A plugin
+that reports it a period late leaves the paths apart by that period while
+the fades run.
 
 Wherever two paths meet again, the earlier one is delayed to match:
 
@@ -175,12 +229,13 @@ when it has some.
 
 - `src/audio/routing.rs`: `Routing`, `Strip`, and `OutputRouter` (the
   audio-thread side).
+- `src/audio/eq_profiles.rs`: the EQ profiles (`EqProfiles`).
 - `src/audio/master.rs`: the output EQ and limiter (`OutputEq`, `Limiter`,
   `MasterProc`).
 - `src/plugins/scanner.rs`: the Send and Return blocks (`SEND_URI`,
   `RETURN_URI`, their parameters).
-- `src/plugins/chain.rs`: `ChainIo`, and `RouteProc` that runs those
-  blocks.
+- `src/plugins/chain.rs`: `ChainIo`; `src/plugins/chain/route.rs`:
+  `RouteProc` that runs those blocks.
 - `src/audio/latency.rs`: `DelayLine`, and the latency reports
   (`LatencyReport`, `BlockLatency`).
 - `src/audio/jack_client.rs`: the ports, the callback and the JACK

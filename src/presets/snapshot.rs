@@ -18,7 +18,10 @@ pub struct Preset {
     pub created_at: u64, // Unix timestamp
     pub modified_at: u64,
 
-    /// Plugin chain configuration
+    /// Flat plugin list of the first versions, read when there is no
+    /// `chain`. Written empty: older versions need the key, and use
+    /// `chain` when it is there.
+    #[serde(default)]
     pub plugins: Vec<PluginConfig>,
 
     /// Global settings
@@ -61,6 +64,10 @@ pub struct PresetChain {
     /// Colour name per block instance_id, for the rack drawing
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub colors: HashMap<usize, String>,
+    /// Trails the user turned on or off, per block instance_id (absent: the
+    /// plugin's default, on for delays and reverbs)
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub trails: HashMap<usize, bool>,
     /// Scenes of the preset (None: slot never used); `nodes` and `params`
     /// hold the state of the current one
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -80,6 +87,16 @@ pub struct PresetChain {
     /// MIDI CCs learned by the blocks
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub midi: Vec<SavedMidiAssign>,
+    /// Expression pedal settings per block instance_id (auto on / off,
+    /// pedal cleared), when not the default
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub pedals: HashMap<usize, crate::state::expression::BlockPedal>,
+    /// What LV2 plugins keep besides their controls (the state extension),
+    /// per block instance_id: Turtle written by lilv, files under
+    /// `/openrig-data/` (the data directory). Restored before the
+    /// parameters and files.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub states: HashMap<usize, String>,
 }
 
 /// A learned MIDI CC as saved: a parameter target is also named by its
@@ -101,12 +118,15 @@ impl Default for PresetChain {
             files: HashMap::new(),
             param_files: HashMap::new(),
             colors: HashMap::new(),
+            trails: HashMap::new(),
             scenes: Vec::new(),
             scene: 0,
             bpm: DEFAULT_BPM,
             stomps: Vec::new(),
             stomp_modes: Vec::new(),
+            states: HashMap::new(),
             midi: Vec::new(),
+            pedals: HashMap::new(),
         }
     }
 }
